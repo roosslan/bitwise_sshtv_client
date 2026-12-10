@@ -2,8 +2,21 @@
 #include "trash.h"
 
 #include <libssh/sftp.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+#endif
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
+#include <set>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -50,8 +63,13 @@ void sortEntries(std::vector<Entry> &entries)
     });
 }
 
-const TColorAttr panelNormal = 0x17;
-const TColorAttr panelTitle = 0x1f;
+constexpr TColorRGB panelBlue(0x0037DA);
+constexpr TColorRGB selectionBlue(0x3A96DD);
+constexpr TColorRGB panelWhite(0xF2F2F2);
+constexpr TColorRGB panelYellow(0xFFFF00);
+constexpr TColorRGB statusGray(0xCCCCCC);
+constexpr TColorAttr panelTitle(panelWhite, panelBlue);
+constexpr TColorAttr panelStatus(TColorRGB(0x000000), statusGray);
 
 class FilePanel : public TListViewer {
 public:
@@ -61,11 +79,47 @@ public:
         options &= ~ofPreProcess;
     }
 
-    void getText(char *dest, short item, short maxLen) override
+    void draw() override
     {
-        const auto &entry = entries.at(item);
-        const auto text = displayText(entry.directory ? "[" + entry.name + "]" : entry.name);
-        std::snprintf(dest, static_cast<size_t>(maxLen) + 1, "%s", text.c_str());
+        const bool active = (state & (sfSelected | sfActive)) == (sfSelected | sfActive);
+        TDrawBuffer line;
+        for (int row = 0; row < size.y; ++row) {
+            const int item = topItem + row;
+            const bool isMarked = item < range && marked.count(entries[item].name);
+            const bool isCurrent = item < range && focused == item && active;
+            const TColorAttr color(isMarked ? panelYellow : panelWhite,
+                                   isCurrent ? selectionBlue : panelBlue);
+            line.moveChar(0, ' ', color, size.x);
+            if (item < range) {
+                const auto &entry = entries[item];
+                const auto name = displayText(entry.directory ? "[" + entry.name + "]" : entry.name);
+                line.moveStr(0, (isMarked ? "* " : "  ") + name, color, size.x);
+            }
+            writeLine(0, row, size.x, 1, line);
+        }
+    }
+
+    void mark()
+    {
+        if (const auto *entry = selected(); entry && entry->name != "..") {
+            if (!marked.erase(entry->name))
+                marked.insert(entry->name);
+        }
+        if (focused + 1 < range)
+            focusItem(focused + 1);
+        drawView();
+    }
+
+    std::vector<Entry> selection() const
+    {
+        std::vector<Entry> result;
+        for (const auto &entry : entries)
+            if (marked.count(entry.name))
+                result.push_back(entry);
+        if (result.empty())
+            if (const auto *entry = selected(); entry && entry->name != "..")
+                result.push_back(*entry);
+        return result;
     }
 
     void display(std::vector<Entry> data)
@@ -74,6 +128,7 @@ public:
         if (data.size() > static_cast<size_t>(std::numeric_limits<short>::max()))
             data.resize(std::numeric_limits<short>::max());
         entries = std::move(data);
+        marked.clear();
         setRange(static_cast<short>(entries.size()));
         if (range)
             focusItem(0);
@@ -88,30 +143,176 @@ public:
 
 private:
     std::vector<Entry> entries;
+    std::set<std::string> marked;
 };
+
+class FileContents : public TListViewer {
+public:
+    FileContents(TRect bounds, TScrollBar *bar, std::vector<std::string> lines) :
+        TListViewer(bounds, 1, nullptr, bar), lines(std::move(lines))
+    {
+        growMode = gfGrowHiX | gfGrowHiY;
+        setRange(static_cast<short>(this->lines.size()));
+    }
+
+    void getText(char *dest, short item, short maxLen) override
+    {
+        std::snprintf(dest, static_cast<size_t>(maxLen) + 1, "%s", lines.at(item).c_str());
+    }
+
+private:
+    std::vector<std::string> lines;
+};
+
+class FileViewerWindow : public TWindow {
+public:
+    FileViewerWindow(TRect bounds, const std::string &title) :
+        TWindowInit(initFrame), TWindow(bounds, title.c_str(), wnNoNumber) {}
+
+    void handleEvent(TEvent &event) override
+    {
+        if (event.what == evKeyDown && event.keyDown.keyCode == kbEsc) {
+            clearEvent(event);
+            close();
+            return;
+        }
+        TWindow::handleEvent(event);
+    }
+};
+
+void showFileViewer(const std::string &name, const std::string &text, size_t limit)
+{
+    auto bounds = TProgram::deskTop->getExtent();
+    auto window = std::make_unique<FileViewerWindow>(bounds, "View: " + name);
+    auto bar = std::make_unique<TScrollBar>(
+        TRect(window->size.x - 1, 1, window->size.x, window->size.y - 1));
+    bar->growMode = gfGrowLoX | gfGrowHiX | gfGrowHiY;
+    std::vector<std::string> lines;
+    const auto columns = static_cast<size_t>(std::clamp(window->size.x - 5, 15, 240));
+    for (size_t pos = 0; pos < std::min(text.size(), limit) && lines.size() < 32766;) {
+        const auto end = std::min(std::min(text.size(), limit), pos + columns);
+        const auto newline = text.find('\n', pos);
+        auto next = std::min(end, newline);
+        if (next != newline && next < text.size()) {
+            while (next > pos && (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80)
+                --next;
+            if (next == pos)
+                next = end;
+        }
+        auto line = text.substr(pos, next - pos);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        std::replace(line.begin(), line.end(), '\t', ' ');
+        lines.push_back(displayText(std::move(line)));
+        pos = next + (next == newline);
+    }
+    if (text.size() > limit || lines.size() == 32766)
+        lines.push_back("[Preview truncated]");
+    if (lines.empty())
+        lines.emplace_back("[Empty file]");
+    auto *view = new FileContents(TRect(1, 1, window->size.x - 1, window->size.y - 1),
+                                  bar.get(), std::move(lines));
+    window->insert(bar.release());
+    window->insert(view);
+    if (auto *valid = TProgram::application->validView(window.release()))
+        TProgram::deskTop->insert(valid);
+}
+
+void editLocalFile(const fs::path &path)
+{
+    struct Suspended {
+        Suspended() { TProgram::application->suspend(); }
+        ~Suspended() { TProgram::application->resume(); }
+    };
+    int result = -1;
+    {
+        const Suspended suspend;
+#ifdef _WIN32
+        const auto quotedPath = L"\"" + path.wstring() + L"\"";
+        const wchar_t *names[] = {L"vi.exe", L"vim.exe"};
+        for (const auto *name : names) {
+            const wchar_t *args[] = {name, quotedPath.c_str(), nullptr};
+            result = static_cast<int>(_wspawnvp(_P_WAIT, name, args));
+            if (result != -1 || errno != ENOENT)
+                break;
+        }
+#else
+        auto filename = path.string();
+        char name[] = "vi";
+        char *args[] = {name, filename.data(), nullptr};
+        pid_t child = 0;
+        if (posix_spawnp(&child, name, nullptr, nullptr, args, environ) == 0) {
+            int status = 0;
+            pid_t finished;
+            do {
+                finished = waitpid(child, &status, 0);
+            } while (finished < 0 && errno == EINTR);
+            if (finished > 0 && WIFEXITED(status))
+                result = WEXITSTATUS(status);
+        }
+#endif
+    }
+    if (result < 0)
+        throw std::runtime_error("Could not run local vi. Install vi or Vim and add it to PATH.");
+    if (result != 0)
+        throw std::runtime_error("Local vi exited with status " + std::to_string(result) + ".");
+}
+
+void moveLocalItem(const fs::path &from, const fs::path &to)
+{
+#ifdef _WIN32
+    if (!MoveFileExW(from.c_str(), to.c_str(), 0)) {
+        const std::error_code error(static_cast<int>(GetLastError()), std::system_category());
+        throw fs::filesystem_error("Could not move local item", from, to, error);
+    }
+#else
+    if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) < 0) {
+        const std::error_code error(errno, std::generic_category());
+        throw fs::filesystem_error("Could not move local item", from, to, error);
+    }
+#endif
+}
 
 class FileManager : public TWindow {
 public:
-    FileManager(TRect bounds, Session connection) :
+    FileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection) :
         TWindowInit(initFrame), TWindow(bounds, "SFTP file manager", wnNoNumber),
-        session(std::move(connection)), sftp(sftp_new(session.get()))
+        connection(std::move(connection))
     {
-        if (!sftp || sftp_init(sftp.get()) != SSH_OK)
-            sshFailure(session.get(), "Could not initialize SFTP");
-        const std::unique_ptr<char, decltype(&ssh_string_free_char)>
-            home(sftp_canonicalize_path(sftp.get(), "."), ssh_string_free_char);
-        if (!home)
-            sshFailure(session.get(), "Could not find the remote home directory");
-
         const auto leftPath = fs::current_path();
         auto left = listLocal(leftPath);
-        auto right = listRemote(home.get());
+        std::string rightPath;
+        std::vector<Entry> right;
+        {
+            BlockingSsh blocking(*this->connection);
+            sftp.reset(sftp_new(session()));
+            try {
+                if (!sftp || sftp_init(sftp.get()) != SSH_OK)
+                    sshFailure(session(), "Could not initialize SFTP");
+                rightPath = canonicalRemote(".");
+                right = listRemote(rightPath);
+            } catch (...) {
+                sftp.reset();
+                throw;
+            }
+        }
+        palette = wpBlueWindow;
         eventMask |= evBroadcast;
         helpCtx = fileContext;
         addPanels();
         setLocal(leftPath, std::move(left));
-        setRemote(home.get(), std::move(right));
+        setRemote(std::move(rightPath), std::move(right));
         localPanel->select();
+        this->connection->fileManager = this;
+    }
+
+    ~FileManager() override
+    {
+        if (transfer.valid())
+            transfer.wait();
+        connection->fileManager = nullptr;
+        BlockingSsh blocking(*connection);
+        sftp.reset();
     }
 
     void sizeLimits(TPoint &minimum, TPoint &maximum) override
@@ -132,9 +333,9 @@ public:
         line.moveStr(0, "Local: " + displayText(localPath.u8string()), panelTitle, half - 2);
         line.moveStr(half - 1, "Remote: " + displayText(remotePath), panelTitle, size.x - half - 1);
         writeLine(1, 1, size.x - 2, 1, line);
-        line.moveChar(0, ' ', panelNormal, size.x - 2);
-        const auto hint = transfer.valid() ? "Transferring..." : "Tab Switch   Enter Open folder   F5 Copy";
-        line.moveStr(0, hint, panelNormal, size.x - 2);
+        line.moveChar(0, ' ', panelStatus, size.x - 2);
+        const auto hint = transfer.valid() ? "Transferring..." : "Tab Switch   Enter Open folder   Ctrl-F7 Go to folder";
+        line.moveStr(0, hint, panelStatus, size.x - 2);
         writeLine(1, size.y - 2, size.x - 2, 1, line);
     }
 
@@ -158,27 +359,41 @@ public:
                 runAction([this] { openDirectory(); });
             return;
         }
-        if ((event.what == evCommand && event.message.command == cmRecycle) ||
-            (event.what == evKeyDown && event.keyDown.keyCode == kbDel)) {
-            clearEvent(event);
-            if (!transfer.valid()) {
-                if (current == localPanel)
-                    runAction([this] { recycleLocal(); });
-                else
-                    showError("Select the local panel to move an item to Trash.");
-            }
-            return;
+        if (event.what == evKeyDown && event.keyDown.keyCode == kbDel) {
+            event.what = evCommand;
+            event.message.command = cmRecycle;
+            event.message.infoPtr = nullptr;
         }
-        if (event.what == evCommand && (event.message.command == cmCopyFile || event.message.command == cmChangeFolder)) {
-            const bool copy = event.message.command == cmCopyFile;
-            clearEvent(event);
-            if (!transfer.valid()) {
-                if (copy)
-                    runAction([this] { copyFile(); });
-                else
-                    runAction([this] { changeFolder(); });
+        if (event.what == evCommand) {
+            const auto command = event.message.command;
+            if (command == cmCloseFileManager) {
+                clearEvent(event);
+                close();
+                return;
             }
-            return;
+            if (command == cmMarkFile) {
+                selectedPanel().mark();
+                clearEvent(event);
+                return;
+            }
+            if (command == cmCopyFile || command == cmChangeFolder || command == cmRecycle ||
+                command == cmViewFile || command == cmEditFile || command == cmMoveFile ||
+                command == cmMakeDirectory) {
+                clearEvent(event);
+                if (!transfer.valid())
+                    runAction([this, command] {
+                        switch (command) {
+                            case cmCopyFile: copyFiles(); break;
+                            case cmChangeFolder: changeFolder(); break;
+                            case cmRecycle: deleteEntries(); break;
+                            case cmViewFile: viewFile(); break;
+                            case cmEditFile: editFile(); break;
+                            case cmMoveFile: moveFiles(); break;
+                            case cmMakeDirectory: makeDirectory(); break;
+                        }
+                    });
+                return;
+            }
         }
         TWindow::handleEvent(event);
     }
@@ -193,7 +408,8 @@ public:
     }
 
 private:
-    Session session;
+    std::shared_ptr<InteractiveConnection> connection;
+    ssh_session session() const { return connection->session.get(); }
     Sftp sftp;
     fs::path localPath;
     std::string remotePath;
@@ -257,7 +473,7 @@ private:
         const std::unique_ptr<sftp_dir_struct, decltype(&sftp_closedir)>
             dir(sftp_opendir(sftp.get(), path.c_str()), sftp_closedir);
         if (!dir)
-            sshFailure(session.get(), "Could not open remote directory");
+            sshFailure(session(), "Could not open remote directory");
         std::vector<Entry> entries;
         if (path != "/")
             entries.push_back({"..", true});
@@ -271,7 +487,7 @@ private:
                                    attr->type == SSH_FILEXFER_TYPE_REGULAR});
         }
         if (!sftp_dir_eof(dir.get()))
-            sshFailure(session.get(), "Could not read remote directory");
+            sshFailure(session(), "Could not read remote directory");
         return entries;
     }
 
@@ -289,102 +505,284 @@ private:
         drawView();
     }
 
+    FilePanel &selectedPanel() const
+    {
+        return *(current == remotePanel ? remotePanel : localPanel);
+    }
+
+    bool localSelected() const { return current != remotePanel; }
+
+    std::string canonicalRemote(const std::string &candidate) const
+    {
+        const std::unique_ptr<char, decltype(&ssh_string_free_char)>
+            path(sftp_canonicalize_path(sftp.get(), candidate.c_str()), ssh_string_free_char);
+        if (!path)
+            sshFailure(session(), "Could not resolve the remote path");
+        return path.get();
+    }
+
+    std::string remoteDestination(const std::string &path) const
+    {
+        return path.front() == '/' ? path : joinRemote(remotePath, path);
+    }
+
+    fs::path localDestination(const std::string &path) const
+    {
+        return localPath / fs::u8path(path);
+    }
+
+    static fs::path localName(const std::string &name)
+    {
+        const auto path = fs::u8path(name);
+        if (name.empty() || name == "." || name == ".." ||
+            path.has_root_path() || path.has_parent_path() || path.filename() != path
+#ifdef _WIN32
+            || name.find_first_of("\\:*?\"<>|") != std::string::npos ||
+            name.back() == '.' || name.back() == ' '
+#endif
+        )
+            throw std::runtime_error("The filename is invalid on the local filesystem.");
+        return path;
+    }
+
     void openDirectory()
     {
-        const bool local = current == localPanel;
-        const Entry *entry = (local ? localPanel : remotePanel)->selected();
+        const auto *entry = selectedPanel().selected();
         if (!entry || !entry->directory)
             return;
-        if (local) {
-            const auto path = entry->name == ".." ? localPath.parent_path() :
-                localPath / fs::u8path(entry->name);
-            setLocal(path, listLocal(path));
+        goToFolder(entry->name);
+    }
+
+    std::string askPath(const std::string &title, const char *label, const char *action,
+                        const std::string &initial = {})
+    {
+        auto dialog = makeDialog(65, 8, title.c_str());
+        auto *input = addField(*dialog, 2, label, 1023, initial);
+        addButtons(*dialog, action);
+        input->select();
+        return TProgram::deskTop->execView(dialog.get()) == cmOK ? input->data : "";
+    }
+
+    void goToFolder(const std::string &requested)
+    {
+        if (localSelected()) {
+            const auto directory = localDestination(requested).lexically_normal();
+            setLocal(directory, listLocal(directory));
         } else {
-            const auto candidate = joinRemote(remotePath, entry->name);
-            const std::unique_ptr<char, decltype(&ssh_string_free_char)>
-                path(sftp_canonicalize_path(sftp.get(), candidate.c_str()), ssh_string_free_char);
-            if (!path)
-                sshFailure(session.get(), "Could not resolve the remote directory");
-            setRemote(path.get(), listRemote(path.get()));
+            BlockingSsh blocking(*connection);
+            const auto directory = canonicalRemote(remoteDestination(requested));
+            setRemote(directory, listRemote(directory));
         }
     }
 
     void changeFolder()
     {
-        const bool local = current == localPanel;
-        auto *dialog = new TDialog(TRect(0, 0, 62, 8),
-                                   local ? "Local directory" : "Remote directory");
-        dialog->options |= ofCentered;
-        auto *input = new TInputLine(TRect(3, 2, 59, 3), 1024);
-        std::string path = local ? localPath.u8string() : remotePath;
-        path.resize(1024, '\0');
-        input->setData(path.data());
-        dialog->insert(input);
-        dialog->insert(new TButton(TRect(33, 5, 45, 7), "Open", cmOK, bfDefault));
-        dialog->insert(new TButton(TRect(47, 5, 59, 7), "Cancel", cmCancel, bfNormal));
-        input->select();
-        const auto result = TProgram::deskTop->execView(dialog);
-        const std::string requested = input->data;
-        destroy(dialog);
-        if (result != cmOK || requested.empty())
-            return;
+        const bool local = localSelected();
+        const auto requested = askPath(local ? "Local directory" : "Remote directory",
+                                       "~F~older", "Open", local ? localPath.u8string() : remotePath);
+        if (!requested.empty())
+            goToFolder(requested);
+    }
 
-        if (local) {
-            const auto directory = localPath / fs::u8path(requested);
-            setLocal(directory, listLocal(directory));
+    std::vector<Entry> selectedEntries() const
+    {
+        auto entries = selectedPanel().selection();
+        if (entries.empty())
+            throw std::runtime_error("Select a file or directory.");
+        return entries;
+    }
+
+    Entry focusedFile() const
+    {
+        const auto *entry = selectedPanel().selected();
+        if (!entry || !entry->regular)
+            throw std::runtime_error("Focus a regular file.");
+        return *entry;
+    }
+
+    std::string describe(const std::vector<Entry> &entries) const
+    {
+        return entries.size() == 1 ? displayText(entries.front().name) :
+            std::to_string(entries.size()) + " selected items";
+    }
+
+    void refreshSelectedPanel()
+    {
+        if (localSelected()) {
+            setLocal(localPath, listLocal(localPath));
         } else {
-            const auto candidate = requested.front() == '/' ? requested :
-                joinRemote(remotePath, requested);
-            const std::unique_ptr<char, decltype(&ssh_string_free_char)>
-                directory(sftp_canonicalize_path(sftp.get(), candidate.c_str()), ssh_string_free_char);
-            if (!directory)
-                sshFailure(session.get(), "Could not resolve the remote directory");
-            setRemote(directory.get(), listRemote(directory.get()));
+            BlockingSsh blocking(*connection);
+            setRemote(remotePath, listRemote(remotePath));
         }
     }
 
-    void recycleLocal()
+    void deleteEntries()
     {
-        const auto *entry = localPanel->selected();
-        if (!entry || entry->name == "..")
+        const auto entries = selectedEntries();
+        const bool local = localSelected();
+        const auto target = describe(entries);
+        if (!confirm(local ? "Move " + target + " to the system Trash?" :
+                            "Permanently delete " + target + "\nfrom the server, including folder contents?"))
             return;
-        const auto name = displayText(entry->name);
-        const auto path = localPath / fs::u8path(entry->name);
-        if (!confirm("Move " + name + " to the system Trash?"))
-            return;
-        moveToTrash(path);
-        setLocal(localPath, listLocal(localPath));
-        logLine("Moved to Trash: " + name);
+
+        try {
+            if (local) {
+                for (const auto &entry : entries)
+                    moveToTrash(localPath / localName(entry.name));
+            } else {
+                BlockingSsh blocking(*connection);
+                for (const auto &entry : entries)
+                    deleteRemoteTree(joinRemote(remotePath, entry.name));
+            }
+        } catch (...) {
+            refreshSelectedPanel();
+            throw;
+        }
+        refreshSelectedPanel();
+        logLine((local ? "Moved to Trash: " : "Deleted from server: ") + target);
     }
 
-    void copyFile()
+    void deleteRemoteTree(const std::string &path)
     {
-        const bool upload = current == localPanel;
-        const auto *entry = (upload ? localPanel : remotePanel)->selected();
-        if (!entry || !entry->regular)
-            throw std::runtime_error("Select a regular file to copy.");
+        const std::unique_ptr<sftp_attributes_struct, decltype(&sftp_attributes_free)>
+            info(sftp_lstat(sftp.get(), path.c_str()), sftp_attributes_free);
+        if (!info)
+            sshFailure(session(), "Could not inspect remote item");
+        if (info->type == SSH_FILEXFER_TYPE_DIRECTORY) {
+            for (const auto &entry : listRemote(path))
+                if (entry.name != "..")
+                    deleteRemoteTree(joinRemote(path, entry.name));
+            if (sftp_rmdir(sftp.get(), path.c_str()) != SSH_OK)
+                sshFailure(session(), "Could not delete remote directory");
+        } else if (sftp_unlink(sftp.get(), path.c_str()) != SSH_OK) {
+            sshFailure(session(), "Could not delete remote file");
+        }
+    }
 
-        // Remote filenames must resolve to one literal local filename.
-        const auto name = fs::u8path(entry->name);
-        if (name.has_root_path() || name.has_parent_path() || name.filename() != name
-#ifdef _WIN32
-            || entry->name.find_first_of("\\:*?\"<>|") != std::string::npos ||
-            entry->name.back() == '.' || entry->name.back() == ' '
-#endif
-        )
-            throw std::runtime_error("This filename cannot be copied to the local filesystem.");
-        const auto local = localPath / name;
-        const auto remote = joinRemote(remotePath, entry->name);
-        const std::string operation = std::string(upload ? "Upload " : "Download ") + displayText(entry->name);
+    void makeDirectory()
+    {
+        const auto requested = askPath("New directory", "~N~ame", "Create");
+        if (requested.empty())
+            return;
+        if (localSelected()) {
+            if (!fs::create_directory(localDestination(requested)))
+                throw std::runtime_error("The local directory already exists.");
+        } else {
+            BlockingSsh blocking(*connection);
+            if (sftp_mkdir(sftp.get(), remoteDestination(requested).c_str(), 0755) != SSH_OK)
+                sshFailure(session(), "Could not create remote directory");
+        }
+        refreshSelectedPanel();
+    }
+
+    void moveFiles()
+    {
+        const auto entries = selectedEntries();
+        const auto requested = askPath("Rename or move " + describe(entries), "~T~o", "Move",
+                                       entries.size() == 1 ? entries.front().name : "");
+        if (requested.empty() || (entries.size() == 1 && requested == entries.front().name))
+            return;
+
+        try {
+            if (localSelected()) {
+                const auto destination = localDestination(requested);
+                const bool intoDirectory = fs::is_directory(destination);
+                if (entries.size() > 1 && !intoDirectory)
+                    throw std::runtime_error("Select an existing directory for multiple items.");
+                for (const auto &entry : entries) {
+                    const auto name = localName(entry.name);
+                    const auto from = localPath / name;
+                    const auto to = intoDirectory ? destination / name : destination;
+                    moveLocalItem(from, to);
+                }
+            } else {
+                BlockingSsh blocking(*connection);
+                const auto destination = remoteDestination(requested);
+                const std::unique_ptr<sftp_attributes_struct, decltype(&sftp_attributes_free)>
+                    info(sftp_stat(sftp.get(), destination.c_str()), sftp_attributes_free);
+                const bool intoDirectory = info && info->type == SSH_FILEXFER_TYPE_DIRECTORY;
+                if (entries.size() > 1 && !intoDirectory)
+                    throw std::runtime_error("Select an existing directory for multiple items.");
+                for (const auto &entry : entries) {
+                    const auto from = joinRemote(remotePath, entry.name);
+                    const auto to = intoDirectory ? joinRemote(destination, entry.name) : destination;
+                    if (sftp_rename(sftp.get(), from.c_str(), to.c_str()) != SSH_OK)
+                        sshFailure(session(), "Could not move remote item");
+                }
+            }
+        } catch (...) {
+            refreshSelectedPanel();
+            throw;
+        }
+        refreshSelectedPanel();
+    }
+
+    void viewFile()
+    {
+        const auto entry = focusedFile();
+        constexpr size_t limit = 1024 * 1024;
+        std::string content;
+        if (localSelected()) {
+            std::ifstream input(localPath / localName(entry.name), std::ios::binary);
+            if (!input)
+                throw std::runtime_error("Could not open the local file.");
+            content.resize(limit + 1);
+            input.read(content.data(), content.size());
+            if (input.bad())
+                throw std::runtime_error("Could not read the local file.");
+            content.resize(input.gcount());
+        } else {
+            BlockingSsh blocking(*connection);
+            const auto path = joinRemote(remotePath, entry.name);
+            const RemoteFile input(sftp_open(sftp.get(), path.c_str(), O_RDONLY, 0));
+            if (!input)
+                sshFailure(session(), "Could not open the remote file");
+            char buffer[8192];
+            while (content.size() <= limit) {
+                const auto count = sftp_read(input.get(), buffer,
+                    std::min(sizeof(buffer), limit + 1 - content.size()));
+                if (count < 0)
+                    sshFailure(session(), "Could not read the remote file");
+                if (!count)
+                    break;
+                content.append(buffer, count);
+            }
+        }
+        showFileViewer(displayText(entry.name), content, limit);
+    }
+
+    void editFile()
+    {
+        const auto entry = focusedFile();
+        if (localSelected()) {
+            editLocalFile(localPath / localName(entry.name));
+        } else {
+            auto *window = createTerminal(TProgram::deskTop->getExtent(), connection,
+                                          joinRemote(remotePath, entry.name));
+            if (auto *view = TProgram::application->validView(window))
+                TProgram::deskTop->insert(view);
+        }
+    }
+
+    void copyFiles()
+    {
+        const bool upload = localSelected();
+        const auto entries = selectedEntries();
+        const std::string operation = std::string(upload ? "Upload " : "Download ") + describe(entries);
         if (!confirm(operation + "?"))
             return;
 
         logLine(operation);
-        transfer = std::async(std::launch::async, [this, upload, local, remote, operation] {
-            if (upload)
-                sendFile(local, remote);
-            else
-                receiveFile(remote, local);
+        transfer = std::async(std::launch::async, [this, upload, entries, operation] {
+            BlockingSsh blocking(*connection);
+            for (const auto &entry : entries) {
+                const auto local = localPath / localName(entry.name);
+                const auto remote = joinRemote(remotePath, entry.name);
+                if (upload)
+                    sendTree(local, remote);
+                else
+                    receiveTree(remote, local, entry);
+            }
             return operation + " completed";
         });
         drawView();
@@ -394,12 +792,44 @@ private:
     {
         if (!transfer.valid() || transfer.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             return;
+
+        runAction([this] { logLine(transfer.get()); });
         runAction([this] {
-            logLine(transfer.get());
             setLocal(localPath, listLocal(localPath));
+            BlockingSsh blocking(*connection);
             setRemote(remotePath, listRemote(remotePath));
         });
         drawView();
+    }
+
+    void sendTree(const fs::path &local, const std::string &remote)
+    {
+        const auto status = fs::symlink_status(local);
+        if (fs::is_regular_file(status)) {
+            sendFile(local, remote);
+            return;
+        }
+        if (!fs::is_directory(status))
+            throw std::runtime_error("Only regular files and directories can be copied.");
+        if (sftp_mkdir(sftp.get(), remote.c_str(), 0755) != SSH_OK)
+            sshFailure(session(), "Could not create remote destination directory");
+        for (const auto &child : fs::directory_iterator(local))
+            sendTree(child.path(), joinRemote(remote, child.path().filename().u8string()));
+    }
+
+    void receiveTree(const std::string &remote, const fs::path &local, const Entry &entry)
+    {
+        if (entry.regular) {
+            receiveFile(remote, local);
+            return;
+        }
+        if (!entry.directory)
+            throw std::runtime_error("Only regular files and directories can be copied.");
+        if (!fs::create_directory(local))
+            throw std::runtime_error("The local destination directory already exists.");
+        for (const auto &child : listRemote(remote))
+            if (child.name != "..")
+                receiveTree(joinRemote(remote, child.name), local / localName(child.name), child);
     }
 
     void sendFile(const fs::path &path, const std::string &remote)
@@ -409,7 +839,7 @@ private:
             throw std::runtime_error("Could not open the local source file.");
         RemoteFile out(sftp_open(sftp.get(), remote.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644));
         if (!out)
-            sshFailure(session.get(), "Could not create remote destination");
+            sshFailure(session(), "Could not create remote destination");
         try {
             char buffer[32768];
             while (in.read(buffer, sizeof(buffer)) || in.gcount()) {
@@ -418,14 +848,14 @@ private:
                 while (offset < count) {
                     const auto written = sftp_write(out.get(), buffer + offset, count - offset);
                     if (written <= 0)
-                        sshFailure(session.get(), "Could not write remote file");
+                        sshFailure(session(), "Could not write remote file");
                     offset += static_cast<size_t>(written);
                 }
             }
             if (in.bad() || !in.eof())
                 throw std::runtime_error("Could not read the local source file.");
             if (sftp_close(out.release()) != SSH_OK)
-                sshFailure(session.get(), "Could not close the remote file");
+                sshFailure(session(), "Could not close the remote file");
         } catch (...) {
             out.reset();
             sftp_unlink(sftp.get(), remote.c_str());
@@ -439,7 +869,7 @@ private:
             throw std::runtime_error("The local destination already exists.");
         const RemoteFile in(sftp_open(sftp.get(), remote.c_str(), O_RDONLY, 0));
         if (!in)
-            sshFailure(session.get(), "Could not open the remote file");
+            sshFailure(session(), "Could not open the remote file");
         auto tempDir = destination.parent_path() / ".sshtv-transfer";
         for (unsigned suffix = 1; !fs::create_directory(tempDir); ++suffix)
             tempDir = destination.parent_path() / (".sshtv-transfer-" + std::to_string(suffix));
@@ -453,7 +883,7 @@ private:
             while (true) {
                 const auto count = sftp_read(in.get(), buffer, sizeof(buffer));
                 if (count < 0)
-                    sshFailure(session.get(), "Could not read the remote file");
+                    sshFailure(session(), "Could not read the remote file");
                 if (!count)
                     break;
                 if (!out.write(buffer, count))
@@ -485,7 +915,7 @@ private:
 
 } // namespace
 
-TWindow *createFileManager(TRect bounds, Session session)
+TWindow *createFileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection)
 {
-    return new FileManager(bounds, std::move(session));
+    return new FileManager(bounds, std::move(connection));
 }

@@ -43,6 +43,12 @@ constexpr ushort cmSaveProfileAs = 109;
 constexpr ushort cmEditForwardings = 110;
 constexpr ushort cmStartForwardings = 111;
 constexpr ushort cmRecycle = 112;
+constexpr ushort cmViewFile = 113;
+constexpr ushort cmEditFile = 114;
+constexpr ushort cmMoveFile = 115;
+constexpr ushort cmMakeDirectory = 116;
+constexpr ushort cmCloseFileManager = 117;
+constexpr ushort cmMarkFile = 118;
 constexpr ushort cmKeyExchange = 120;
 constexpr ushort cmHostKey = 121;
 constexpr ushort cmEncryption = 122;
@@ -55,8 +61,9 @@ std::string displayText(std::string text);
 void logLine(const std::string &text);
 void showError(const std::string &text);
 bool confirm(const std::string &text);
-TWindow *createTerminal(TRect bounds, Session session);
-TWindow *createFileManager(TRect bounds, Session session);
+TWindow *createTerminal(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
+                        const std::string &editPath = {});
+TWindow *createFileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection);
 
 struct DestroyDialog {
     void operator()(TDialog *dialog) const { TObject::destroy(dialog); }

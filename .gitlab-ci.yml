@@ -1,0 +1,15 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+
+stages: [build]
+
+windows-installer:
+  stage: build
+  tags: [saas-windows-medium-amd64]
+  script:
+    - pwsh -NoLogo -NoProfile -File ./ci/build-windows.ps1 -PushNumber $env:CI_PIPELINE_IID
+  artifacts:
+    name: "bitwise-sshtv-windows-x64-$CI_PIPELINE_IID"
+    paths:
+      - build/ci/dist/*-Setup.exe

@@ -114,13 +114,14 @@ Dialog makeDialog(int width, int height, const char *title)
 
 namespace {
 
-enum class ConnectionMode { terminal, sftp, forwarding };
+enum class ConnectionMode { terminal, forwarding };
 
 class ClientApplication : public TApplication {
 public:
     ClientApplication() : TProgInit(initStatus, initMenu, initDeskTop)
     {
         setTimer(30, 30);
+        disableCommand(cmSftp);
         logLine("Bitwise SSHTV Client started");
     }
 
@@ -129,6 +130,7 @@ public:
         TApplication::handleEvent(event);
         if (event.what == evBroadcast && event.message.command == cmTimerExpired) {
             finishConnection();
+            updateSftpCommand();
             return;
         }
         if (event.what != evCommand)
@@ -137,7 +139,7 @@ public:
         try {
             switch (event.message.command) {
                 case cmSsh: startConnection(ConnectionMode::terminal); break;
-                case cmSftp: startConnection(ConnectionMode::sftp); break;
+                case cmSftp: openSftp(); break;
                 case cmLoadProfile: profileFile(false, false); break;
                 case cmSaveProfile: profileFile(true, false); break;
                 case cmSaveProfileAs: profileFile(true, true); break;
@@ -151,7 +153,8 @@ public:
                 case cmLog: showLog(); break;
                 case cmColors: colors(); break;
                 case cmAbout:
-                    messageBox("Bitwise SSHTV Client 0.2.0\nTurbo Vision, libssh and libvterm",
+                    messageBox("Bitwise SSHTV Client " BITWISE_SSHTV_VERSION
+                               "\nTurbo Vision, libssh and libvterm\n(c) Rasa, www.sborka.dev",
                                mfInformation | mfOKButton);
                     break;
                 default: return;
@@ -164,6 +167,7 @@ public:
 
 private:
     Profile profile;
+    std::vector<std::weak_ptr<InteractiveConnection>> connections;
     std::future<Session> pending;
     ConnectionMode pendingMode = ConnectionMode::terminal;
     std::vector<ForwardRule> pendingRules;
@@ -212,13 +216,19 @@ private:
             + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit)
             + *new TStatusItem(nullptr, kbAltF3, cmClose);
         auto &fileKeys = *new TStatusDef(fileContext, fileContext)
+            + *new TStatusItem("~Ins~ Mark", kbIns, cmMarkFile)
+            + *new TStatusItem("~F3~ View", kbF3, cmViewFile)
+            + *new TStatusItem("~F4~ Edit", kbF4, cmEditFile)
             + *new TStatusItem("~F5~ Copy", kbF5, cmCopyFile)
-            + *new TStatusItem("~F7~ Folder", kbF7, cmChangeFolder)
-            + *new TStatusItem("~F8~ Trash", kbF8, cmRecycle)
-            + *new TStatusItem("~F10~ Menu", kbF10, cmMenu)
-            + *new TStatusItem("~Alt-F3~ Close", kbAltF3, cmClose)
-            + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit);
+            + *new TStatusItem("~F6~ Move", kbF6, cmMoveFile)
+            + *new TStatusItem("~F7~ Mkdir", kbF7, cmMakeDirectory)
+            + *new TStatusItem("~F8~ Del", kbF8, cmRecycle)
+            + *new TStatusItem("~F10~ Close", kbF10, cmCloseFileManager)
+            + *new TStatusItem(nullptr, kbAltF3, cmClose)
+            + *new TStatusItem(nullptr, kbAltF10, cmMenu)
+            + *new TStatusItem(nullptr, kbCtrlF7, cmChangeFolder);
         auto &terminalKeys = *new TStatusDef(terminalContext, terminalContext)
+            + *new TStatusItem("~Ctrl-F3~ SFTP", kbCtrlF3, cmSftp)
             + *new TStatusItem("~Ctrl-F8~ Log", kbCtrlF8, cmLog)
             + *new TStatusItem("~Alt-F10~ Menu", kbAltF10, cmMenu)
             + *new TStatusItem("~Alt-F3~ Close", kbAltF3, cmClose)
@@ -314,8 +324,8 @@ private:
             showError("Add at least one rule in Session > Edit port forwardings.");
             return;
         }
-        const char *title = mode == ConnectionMode::sftp ? "SFTP connection" :
-            mode == ConnectionMode::forwarding ? "Port forwardings connection" : "SSH connection";
+        const char *title = mode == ConnectionMode::forwarding ?
+            "Port forwardings connection" : "SSH connection";
         if (!editProfile(title, "Connect"))
             return;
         pendingMode = mode;
@@ -338,14 +348,13 @@ private:
                 TWindow *window = nullptr;
                 const char *message = nullptr;
                 switch (pendingMode) {
-                    case ConnectionMode::terminal:
-                        window = createTerminal(bounds, std::move(session));
+                    case ConnectionMode::terminal: {
+                        auto connection = std::make_shared<InteractiveConnection>(std::move(session));
+                        connections.emplace_back(connection);
+                        window = createTerminal(bounds, std::move(connection));
                         message = "SSH terminal opened";
                         break;
-                    case ConnectionMode::sftp:
-                        window = createFileManager(bounds, std::move(session));
-                        message = "SFTP file manager opened";
-                        break;
+                    }
                     case ConnectionMode::forwarding:
                         window = createForwardingWindow(bounds, std::move(session), std::move(pendingRules));
                         message = "Port forwarding session opened";
@@ -362,6 +371,45 @@ private:
             showError(error.what());
         }
         completing = false;
+    }
+
+    std::shared_ptr<InteractiveConnection> activeConnection()
+    {
+        connections.erase(std::remove_if(connections.begin(), connections.end(),
+            [](const auto &connection) { return connection.expired(); }), connections.end());
+        std::shared_ptr<InteractiveConnection> mostRecent;
+        for (auto item = connections.rbegin(); item != connections.rend(); ++item) {
+            if (auto connection = item->lock(); connection && connection->shellOpen) {
+                if (deskTop->current == connection->terminal || deskTop->current == connection->fileManager)
+                    return connection;
+                if (!mostRecent)
+                    mostRecent = std::move(connection);
+            }
+        }
+        return mostRecent;
+    }
+
+    void updateSftpCommand()
+    {
+        if (activeConnection())
+            enableCommand(cmSftp);
+        else
+            disableCommand(cmSftp);
+    }
+
+    void openSftp()
+    {
+        auto connection = activeConnection();
+        if (!connection)
+            return;
+        if (connection->fileManager) {
+            connection->fileManager->select();
+            return;
+        }
+        if (auto *window = validView(createFileManager(deskTop->getExtent(), connection))) {
+            deskTop->insert(window);
+            logLine("SFTP file manager opened on the existing SSH session");
+        }
     }
 
     bool verifyHost(ssh_session session)

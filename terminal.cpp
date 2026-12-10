@@ -54,16 +54,37 @@ VTermKey terminalKey(ushort key)
     }
 }
 
+std::string editCommand(const std::string &path)
+{
+    std::string command = "vi '";
+    for (char ch : path) {
+        if (ch == '\'')
+            command += "'\\''";
+        else
+            command += ch;
+    }
+    command += '\'';
+    return command;
+}
+
 class TerminalView : public TView {
 public:
-    TerminalView(TRect bounds, Session connection) :
-        TView(bounds), session(std::move(connection)), channel(ssh_channel_new(session.get())),
+    TerminalView(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
+                 const std::string &editPath) :
+        TView(bounds), connection(std::move(connection)), editor(!editPath.empty()),
         terminal(vterm_new(std::max(1, size.y), std::max(1, size.x)), vterm_free)
     {
-        if (!channel || ssh_channel_open_session(channel.get()) != SSH_OK ||
-            ssh_channel_request_pty_size(channel.get(), "xterm-256color", size.x, size.y) != SSH_OK ||
-            ssh_channel_request_shell(channel.get()) != SSH_OK)
-            sshFailure(session.get(), "Could not open the SSH shell");
+        {
+            BlockingSsh blocking(*this->connection);
+            channel.reset(ssh_channel_new(session()));
+            if (!channel || ssh_channel_open_session(channel.get()) != SSH_OK ||
+                ssh_channel_request_pty_size(channel.get(), "xterm-256color", size.x, size.y) != SSH_OK ||
+                (editor ? ssh_channel_request_exec(channel.get(), editCommand(editPath).c_str()) :
+                          ssh_channel_request_shell(channel.get())) != SSH_OK) {
+                channel.reset();
+                sshFailure(session(), editor ? "Could not start remote vi" : "Could not open the SSH shell");
+            }
+        }
         if (!terminal)
             throw std::runtime_error("Could not allocate the terminal emulator.");
 
@@ -79,8 +100,21 @@ public:
         vterm_screen_set_default_colors(screen, &fg, &bg);
         vterm_screen_reset(screen, 1);
         vterm_output_set_callback(terminal.get(), appendOutput, this);
-        ssh_set_blocking(session.get(), 0);
+        if (!editor) {
+            ssh_set_blocking(session(), 0);
+            this->connection->shellOpen = true;
+        }
         showCursor();
+    }
+
+    ~TerminalView() override
+    {
+        const std::lock_guard<std::mutex> lock(connection->io);
+        if (!editor) {
+            connection->shellOpen = false;
+            connection->terminal = nullptr;
+        }
+        channel.reset();
     }
 
     void changeBounds(const TRect &bounds) override
@@ -161,8 +195,10 @@ public:
     }
 
 private:
-    Session session;
+    std::shared_ptr<InteractiveConnection> connection;
+    bool editor;
     Channel channel;
+    ssh_session session() const { return connection->session.get(); }
     Emulator terminal;
     VTermScreen *screen = nullptr;
     std::string outbound;
@@ -177,6 +213,8 @@ private:
     void finish(const char *reason)
     {
         closed = true;
+        if (!editor)
+            connection->shellOpen = false;
         hideCursor();
         vterm_input_write(terminal.get(), reason, std::char_traits<char>::length(reason));
         logLine(reason + 2);
@@ -185,6 +223,9 @@ private:
     void pump()
     {
         if (closed)
+            return;
+        const std::unique_lock<std::mutex> lock(connection->io, std::try_to_lock);
+        if (!lock)
             return;
         if (needsResize && size.x > 0 && size.y > 0)
             needsResize = ssh_channel_change_pty_size(channel.get(), size.x, size.y) == SSH_AGAIN;
@@ -209,7 +250,7 @@ private:
                 changed = true;
             } else {
                 if (read == SSH_ERROR || ssh_channel_is_eof(channel.get()) ||
-                    !ssh_is_connected(session.get())) {
+                    !ssh_is_connected(session())) {
                     finish("\r\n[SSH session closed]");
                     changed = true;
                 }
@@ -223,13 +264,16 @@ private:
 
 } // namespace
 
-TWindow *createTerminal(TRect bounds, Session session)
+TWindow *createTerminal(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
+                        const std::string &editPath)
 {
     auto view = std::make_unique<TerminalView>(
         TRect(1, 1, bounds.b.x - bounds.a.x - 1, bounds.b.y - bounds.a.y - 1),
-        std::move(session));
-    auto window = std::make_unique<TWindow>(bounds, "SSH terminal", wnNoNumber);
+        connection, editPath);
+    auto window = std::make_unique<TWindow>(bounds, editPath.empty() ? "SSH terminal" : "Remote vi", wnNoNumber);
     window->helpCtx = terminalContext;
     window->insert(view.release());
+    if (editPath.empty())
+        connection->terminal = window.get();
     return window.release();
 }

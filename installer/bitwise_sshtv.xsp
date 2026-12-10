@@ -1,0 +1,42 @@
+[Version]
+Signature = "$XPSetup$"
+SifVersion = 1
+
+[Product]
+Name = Bitwise SSHTV Client
+Version = 0.2.0
+Publisher = Rasa
+ProductCode = {DD3C58DC-EDE4-4298-9D10-159A47B7E625}
+InstallDir = "%LOCALAPPDATA%\Programs\Bitwise SSHTV Client"
+AllowChangeDir = 1
+Scope = user
+
+[Directories]
+1 = %INSTALLDIR%
+
+[Components]
+program
+
+[Component.program]
+Description = Bitwise SSHTV Client
+Cabinet = program.cab
+Directory = 1
+Source = %XPS_PAYLOAD%
+Include = bitwise_sshtv.exe
+Recurse = 0
+
+[Shortcuts]
+Programs, "Bitwise SSHTV Client", "%INSTALLDIR%\bitwise_sshtv.exe", "", "%USERPROFILE%"
+
+[Registry]
+
+[KillProcesses]
+bitwise_sshtv.exe
+
+[RunAfterInstall]
+
+[Build]
+Output = dist
+SingleFile = Bitwise-SSHTV-Setup.exe
+Mode = single
+Compression = MSZIP

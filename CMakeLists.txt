@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(BitwiseSSHTV VERSION 0.2.0 LANGUAGES C CXX)
 
+set(BITWISE_SSHTV_VERSION "${PROJECT_VERSION}" CACHE STRING "Version shown in About and used by CI")
+if(NOT BITWISE_SSHTV_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+    message(FATAL_ERROR "BITWISE_SSHTV_VERSION must have the form major.minor.patch")
+endif()
+
 include(FetchContent)
 set(TVISION_SOURCE_DIR "" CACHE PATH "Local Turbo Vision checkout")
 set(TV_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -51,6 +56,7 @@ find_package(Threads REQUIRED)
 add_executable(bitwise_sshtv
     main.cpp connection.cpp profile.cpp terminal.cpp files.cpp settings.cpp forwarding.cpp trash.cpp)
 target_compile_features(bitwise_sshtv PRIVATE cxx_std_17)
+target_compile_definitions(bitwise_sshtv PRIVATE BITWISE_SSHTV_VERSION="${BITWISE_SSHTV_VERSION}")
 target_link_libraries(bitwise_sshtv PRIVATE tvision ${ssh_target} vterm tomlplusplus::tomlplusplus Threads::Threads)
 if(WIN32)
     target_link_libraries(bitwise_sshtv PRIVATE ws2_32 ole32 shell32 uuid)

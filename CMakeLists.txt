@@ -1,0 +1,64 @@
+cmake_minimum_required(VERSION 3.16)
+project(BitwiseSSHTV VERSION 0.2.0 LANGUAGES C CXX)
+
+include(FetchContent)
+set(TVISION_SOURCE_DIR "" CACHE PATH "Local Turbo Vision checkout")
+set(TV_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+if(TVISION_SOURCE_DIR)
+    add_subdirectory("${TVISION_SOURCE_DIR}" tvision EXCLUDE_FROM_ALL)
+else()
+    FetchContent_Declare(tvision
+        GIT_REPOSITORY https://gitlab.com/ru1la/tvision.git
+        GIT_TAG b5fc1e50dcc2da062d72f43eb3662894d25aaf30)
+    FetchContent_MakeAvailable(tvision)
+endif()
+
+find_package(libssh 0.9 CONFIG QUIET)
+if(TARGET ssh)
+    set(ssh_target ssh)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh>=0.9)
+    set(ssh_target PkgConfig::LIBSSH)
+endif()
+
+find_package(tomlplusplus 3 CONFIG QUIET)
+if(NOT TARGET tomlplusplus::tomlplusplus)
+    FetchContent_Declare(tomlplusplus
+        GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
+        GIT_TAG v3.4.0
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(tomlplusplus)
+endif()
+
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+FetchContent_Declare(vterm_source
+    URL https://deb.debian.org/debian/pool/main/libv/libvterm/libvterm_0.3.3.orig.tar.gz
+    URL_HASH SHA256=09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0)
+FetchContent_MakeAvailable(vterm_source)
+set(vterm_dir "${vterm_source_SOURCE_DIR}")
+file(GLOB vterm_c CONFIGURE_DEPENDS "${vterm_dir}/src/*.c")
+add_library(vterm STATIC ${vterm_c})
+set_target_properties(vterm PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(vterm PUBLIC "${vterm_dir}/include")
+if(MSVC)
+    target_compile_options(vterm PRIVATE /utf-8)
+endif()
+
+find_package(Threads REQUIRED)
+add_executable(bitwise_sshtv
+    main.cpp connection.cpp profile.cpp terminal.cpp files.cpp settings.cpp forwarding.cpp trash.cpp)
+target_compile_features(bitwise_sshtv PRIVATE cxx_std_17)
+target_link_libraries(bitwise_sshtv PRIVATE tvision ${ssh_target} vterm tomlplusplus::tomlplusplus Threads::Threads)
+if(WIN32)
+    target_link_libraries(bitwise_sshtv PRIVATE ws2_32 ole32 shell32 uuid)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
+    target_link_libraries(bitwise_sshtv PRIVATE PkgConfig::GIO)
+endif()
+if(MSVC)
+    target_compile_options(bitwise_sshtv PRIVATE /utf-8)
+endif()

@@ -1,0 +1,164 @@
+#include "profile.h"
+
+#if __has_include(<toml++/toml.hpp>)
+#include <toml++/toml.hpp>
+#else
+#include <toml++/toml.h>
+#endif
+#include <fstream>
+#include <set>
+#include <string_view>
+#include <stdexcept>
+
+namespace {
+
+bool validPort(int64_t port)
+{
+    return port > 0 && port <= 65535;
+}
+
+bool validAddress(std::string_view host)
+{
+    return !host.empty() && host.find_first_of(" \t\r\n") == host.npos &&
+           host.find('\0') == host.npos;
+}
+
+} // namespace
+
+void validateForwardings(const std::vector<ForwardRule> &rules)
+{
+    std::set<int> serverPorts;
+    std::set<std::pair<std::string, int>> clientAddresses;
+    for (const auto &rule : rules) {
+        if (!validPort(rule.listenPort) || !validPort(rule.targetPort) ||
+            !validAddress(rule.listenHost) || !validAddress(rule.targetHost) ||
+            rule.targetHost == "*")
+            throw std::runtime_error("A forwarding rule requires two addresses and ports from 1 to 65535.");
+
+        const bool inserted = rule.direction == ForwardDirection::serverToClient ?
+            serverPorts.insert(rule.listenPort).second :
+            clientAddresses.emplace(rule.listenHost, rule.listenPort).second;
+        if (!inserted)
+            throw std::runtime_error("A forwarding rule already uses that listener.");
+    }
+}
+
+void validate(const Profile &profile)
+{
+    if (profile.host.empty() || profile.user.empty() || profile.port < 1 ||
+        profile.port > 65535)
+        throw std::runtime_error("Enter a host, user and port from 1 to 65535.");
+    if (profile.host.find_first_of(" \t\r\n") != std::string::npos ||
+        profile.user.find_first_of("\r\n") != std::string::npos ||
+        profile.host.find('\0') != std::string::npos ||
+        profile.user.find('\0') != std::string::npos ||
+        profile.identity.find('\0') != std::string::npos)
+        throw std::runtime_error("The profile contains an invalid host, user or key path.");
+    validateForwardings(profile.tunnels);
+}
+
+Profile loadProfile(const std::filesystem::path &path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("Cannot open the profile.");
+    const auto doc = toml::parse(input);
+    const auto port = doc["port"].value<int64_t>();
+    if (!port || *port < 1 || *port > 65535)
+        throw std::runtime_error("The TOML profile requires a port from 1 to 65535.");
+    Profile profile{doc["host"].value_or(""), doc["user"].value_or(""),
+                    doc["identity"].value_or(""), static_cast<int>(*port)};
+    if (const auto *algorithms = doc["algorithms"].as_table()) {
+        for (size_t group = 0; group < algorithmFields.size(); ++group) {
+            const auto entry = (*algorithms)[algorithmFields[group]];
+            if (!entry)
+                continue;
+            const auto *list = entry.as_array();
+            if (!list)
+                throw std::runtime_error("An algorithm group must be a TOML array of names.");
+            std::set<std::string> seen;
+            for (const auto &item : *list) {
+                const auto name = item.value<std::string>();
+                if (!name || name->empty() || name->find_first_not_of(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@") != name->npos ||
+                    !seen.insert(*name).second)
+                    throw std::runtime_error("An algorithm group contains an invalid or duplicate name.");
+                profile.algorithms[group].push_back(*name);
+            }
+        }
+    } else if (doc.contains("algorithms")) {
+        throw std::runtime_error("The algorithms section must be a TOML table.");
+    }
+
+    if (const auto *rules = doc["forwardings"].as_array()) {
+        for (const auto &rule : *rules) {
+            const auto *table = rule.as_table();
+            if (!table)
+                throw std::runtime_error("Each forwarding rule must be a TOML table.");
+            const auto direction = (*table)["direction"].value_or(std::string_view{});
+            const auto listenPort = (*table)["listen_port"].value_or<int64_t>(0);
+            const auto targetPort = (*table)["target_port"].value_or<int64_t>(0);
+            if ((direction != "C2S" && direction != "S2C") ||
+                !validPort(listenPort) || !validPort(targetPort))
+                throw std::runtime_error("Invalid forwarding direction or port in the profile.");
+            profile.tunnels.push_back({
+                direction == "S2C" ? ForwardDirection::serverToClient : ForwardDirection::clientToServer,
+                (*table)["listen_host"].value_or("127.0.0.1"), static_cast<int>(listenPort),
+                (*table)["target_host"].value_or(""), static_cast<int>(targetPort)
+            });
+        }
+    } else if (doc.contains("forwardings")) {
+        throw std::runtime_error("The forwardings section must be a TOML array of tables.");
+    }
+
+    validate(profile);
+    return profile;
+}
+
+void saveProfile(const std::filesystem::path &path, const Profile &profile)
+{
+    validate(profile);
+    toml::table doc{{"host", profile.host}, {"user", profile.user},
+                    {"identity", profile.identity}, {"port", profile.port}};
+    toml::table algorithms;
+    for (size_t group = 0; group < algorithmFields.size(); ++group) {
+        toml::array list;
+        for (const auto &name : profile.algorithms[group])
+            list.push_back(name);
+        if (!list.empty())
+            algorithms.insert(algorithmFields[group], std::move(list));
+    }
+    if (!algorithms.empty())
+        doc.insert("algorithms", std::move(algorithms));
+
+    toml::array rules;
+    for (const auto &rule : profile.tunnels) {
+        rules.push_back(toml::table{
+            {"direction", rule.direction == ForwardDirection::clientToServer ? "C2S" : "S2C"},
+            {"listen_host", rule.listenHost}, {"listen_port", rule.listenPort},
+            {"target_host", rule.targetHost}, {"target_port", rule.targetPort}
+        });
+    }
+    if (!rules.empty())
+        doc.insert("forwardings", std::move(rules));
+    namespace fs = std::filesystem;
+    const auto parent = path.parent_path();
+    auto staging = parent / ".sshtv-profile";
+    for (unsigned index = 1; !fs::create_directory(staging); ++index)
+        staging = parent / (".sshtv-profile-" + std::to_string(index));
+    const auto temporary = staging / "profile.toml";
+    std::error_code ignored;
+    try {
+        std::ofstream output(temporary, std::ios::binary);
+        output << doc << '\n';
+        output.close();
+        if (!output)
+            throw std::runtime_error("Could not write the profile.");
+        fs::rename(temporary, path);
+    } catch (...) {
+        fs::remove(temporary, ignored);
+        fs::remove(staging, ignored);
+        throw;
+    }
+    fs::remove(staging, ignored);
+}

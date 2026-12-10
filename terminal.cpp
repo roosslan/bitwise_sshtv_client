@@ -1,0 +1,235 @@
+#include "ui.h"
+
+#include <vterm.h>
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+
+struct ChannelDeleter {
+    void operator()(ssh_channel channel) const { ssh_channel_free(channel); }
+};
+using Channel = std::unique_ptr<ssh_channel_struct, ChannelDeleter>;
+using Emulator = std::unique_ptr<VTerm, decltype(&vterm_free)>;
+
+TColor rgb(VTermScreen *screen, VTermColor color)
+{
+    vterm_screen_convert_color_to_rgb(screen, &color);
+    return TColorRGB(color.rgb.red, color.rgb.green, color.rgb.blue);
+}
+
+void appendUtf8(std::string &text, uint32_t ch)
+{
+    if (ch <= 0x7f) {
+        text += static_cast<char>(ch);
+        return;
+    }
+    const int count = ch <= 0x7ff ? 2 : ch <= 0xffff ? 3 : 4;
+    text += static_cast<char>((count == 2 ? 0xc0 : count == 3 ? 0xe0 : 0xf0) |
+                              (ch >> (6 * (count - 1))));
+    for (int i = count - 2; i >= 0; --i)
+        text += static_cast<char>(0x80 | ((ch >> (6 * i)) & 0x3f));
+}
+
+VTermKey terminalKey(ushort key)
+{
+    switch (key) {
+        case kbEnter: return VTERM_KEY_ENTER;
+        case kbTab: case kbShiftTab: return VTERM_KEY_TAB;
+        case kbBack: return VTERM_KEY_BACKSPACE;
+        case kbEsc: return VTERM_KEY_ESCAPE;
+        case kbUp: return VTERM_KEY_UP;
+        case kbDown: return VTERM_KEY_DOWN;
+        case kbLeft: return VTERM_KEY_LEFT;
+        case kbRight: return VTERM_KEY_RIGHT;
+        case kbHome: return VTERM_KEY_HOME;
+        case kbEnd: return VTERM_KEY_END;
+        case kbIns: return VTERM_KEY_INS;
+        case kbDel: return VTERM_KEY_DEL;
+        case kbPgUp: return VTERM_KEY_PAGEUP;
+        case kbPgDn: return VTERM_KEY_PAGEDOWN;
+        default: return VTERM_KEY_NONE;
+    }
+}
+
+class TerminalView : public TView {
+public:
+    TerminalView(TRect bounds, Session connection) :
+        TView(bounds), session(std::move(connection)), channel(ssh_channel_new(session.get())),
+        terminal(vterm_new(std::max(1, size.y), std::max(1, size.x)), vterm_free)
+    {
+        if (!channel || ssh_channel_open_session(channel.get()) != SSH_OK ||
+            ssh_channel_request_pty_size(channel.get(), "xterm-256color", size.x, size.y) != SSH_OK ||
+            ssh_channel_request_shell(channel.get()) != SSH_OK)
+            sshFailure(session.get(), "Could not open the SSH shell");
+        if (!terminal)
+            throw std::runtime_error("Could not allocate the terminal emulator.");
+
+        options |= ofSelectable | ofFirstClick;
+        growMode = gfGrowHiX | gfGrowHiY;
+        eventMask |= evBroadcast;
+        vterm_set_utf8(terminal.get(), 1);
+        screen = vterm_obtain_screen(terminal.get());
+        vterm_screen_enable_altscreen(screen, 1);
+        VTermColor fg{}, bg{};
+        vterm_color_rgb(&fg, 0, 255, 0);
+        vterm_color_rgb(&bg, 0, 0, 0);
+        vterm_screen_set_default_colors(screen, &fg, &bg);
+        vterm_screen_reset(screen, 1);
+        vterm_output_set_callback(terminal.get(), appendOutput, this);
+        ssh_set_blocking(session.get(), 0);
+        showCursor();
+    }
+
+    void changeBounds(const TRect &bounds) override
+    {
+        TView::changeBounds(bounds);
+        vterm_set_size(terminal.get(), std::max(1, size.y), std::max(1, size.x));
+        needsResize = true;
+    }
+
+    void draw() override
+    {
+        TDrawBuffer row;
+        const TColorAttr fallback(TColorRGB(0, 255, 0), TColorRGB(0, 0, 0));
+        for (int y = 0; y < size.y; ++y) {
+            row.moveChar(0, ' ', fallback, size.x);
+            for (int x = 0; x < size.x; ++x) {
+                VTermScreenCell cell{};
+                if (!vterm_screen_get_cell(screen, {y, x}, &cell) ||
+                    cell.chars[0] == UINT32_MAX)
+                    continue;
+                auto fg = rgb(screen, cell.fg);
+                auto bg = rgb(screen, cell.bg);
+                if (cell.attrs.reverse)
+                    std::swap(fg, bg);
+                ushort style = 0;
+                if (cell.attrs.bold) style |= slBold;
+                if (cell.attrs.italic) style |= slItalic;
+                if (cell.attrs.underline) style |= slUnderline;
+                if (cell.attrs.blink) style |= slBlink;
+                if (cell.attrs.strike) style |= slStrike;
+                const TColorAttr color(fg, bg, style);
+                std::string glyph;
+                for (auto ch : cell.chars) {
+                    if (ch == 0)
+                        break;
+                    appendUtf8(glyph, ch);
+                }
+                if (glyph.empty())
+                    row.putAttribute(x, color);
+                else
+                    row.moveStr(x, glyph, color, size.x - x);
+            }
+            writeLine(0, y, size.x, 1, row);
+        }
+        VTermPos cursor{};
+        vterm_state_get_cursorpos(vterm_obtain_state(terminal.get()), &cursor);
+        setCursor(cursor.col, cursor.row);
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        TView::handleEvent(event);
+        if (event.what == evBroadcast && event.message.command == cmTimerExpired) {
+            pump();
+            return;
+        }
+        if (event.what != evKeyDown || closed)
+            return;
+
+        const auto &key = event.keyDown;
+        auto code = terminalKey(key.keyCode);
+        static constexpr std::array<ushort, 12> functionKeys{
+            kbF1, kbF2, kbF3, kbF4, kbF5, kbF6, kbF7, kbF8, kbF9, kbF10, kbF11, kbF12};
+        const auto fn = std::find(functionKeys.begin(), functionKeys.end(), key.keyCode);
+        if (fn != functionKeys.end())
+            code = static_cast<VTermKey>(VTERM_KEY_FUNCTION(1 + (fn - functionKeys.begin())));
+
+        if (code != VTERM_KEY_NONE)
+            vterm_keyboard_key(terminal.get(), code,
+                               key.keyCode == kbShiftTab ? VTERM_MOD_SHIFT : VTERM_MOD_NONE);
+        else if (key.textLength)
+            outbound.append(key.text, key.textLength);
+        else if (key.charScan.charCode > 0 && key.charScan.charCode < 32)
+            outbound.push_back(static_cast<char>(key.charScan.charCode));
+        else
+            return;
+        clearEvent(event);
+    }
+
+private:
+    Session session;
+    Channel channel;
+    Emulator terminal;
+    VTermScreen *screen = nullptr;
+    std::string outbound;
+    bool closed = false;
+    bool needsResize = false;
+
+    static void appendOutput(const char *text, size_t length, void *self)
+    {
+        static_cast<TerminalView *>(self)->outbound.append(text, length);
+    }
+
+    void finish(const char *reason)
+    {
+        closed = true;
+        hideCursor();
+        vterm_input_write(terminal.get(), reason, std::char_traits<char>::length(reason));
+        logLine(reason + 2);
+    }
+
+    void pump()
+    {
+        if (closed)
+            return;
+        if (needsResize && size.x > 0 && size.y > 0)
+            needsResize = ssh_channel_change_pty_size(channel.get(), size.x, size.y) == SSH_AGAIN;
+
+        if (!outbound.empty()) {
+            const int sent = ssh_channel_write(channel.get(), outbound.data(),
+                                               std::min<size_t>(outbound.size(), 4096));
+            if (sent > 0)
+                outbound.erase(0, sent);
+            else if (sent == SSH_ERROR)
+                finish("\r\n[SSH write failed]");
+        }
+
+        bool changed = closed;
+        char data[4096];
+        for (int i = 0; i < 16 && !closed; ++i) {
+            int read = ssh_channel_read_nonblocking(channel.get(), data, sizeof(data), 0);
+            if (read == 0 || read == SSH_AGAIN)
+                read = ssh_channel_read_nonblocking(channel.get(), data, sizeof(data), 1);
+            if (read > 0) {
+                vterm_input_write(terminal.get(), data, read);
+                changed = true;
+            } else {
+                if (read == SSH_ERROR || ssh_channel_is_eof(channel.get()) ||
+                    !ssh_is_connected(session.get())) {
+                    finish("\r\n[SSH session closed]");
+                    changed = true;
+                }
+                break;
+            }
+        }
+        if (changed)
+            drawView();
+    }
+};
+
+} // namespace
+
+TWindow *createTerminal(TRect bounds, Session session)
+{
+    auto view = std::make_unique<TerminalView>(
+        TRect(1, 1, bounds.b.x - bounds.a.x - 1, bounds.b.y - bounds.a.y - 1),
+        std::move(session));
+    auto window = std::make_unique<TWindow>(bounds, "SSH terminal", wnNoNumber);
+    window->helpCtx = terminalContext;
+    window->insert(view.release());
+    return window.release();
+}

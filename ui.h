@@ -1,0 +1,72 @@
+#pragma once
+
+#define Uses_MsgBox
+#define Uses_TApplication
+#define Uses_TButton
+#define Uses_TColorDialog
+#define Uses_TColorGroup
+#define Uses_TColorItem
+#define Uses_TDeskTop
+#define Uses_TDialog
+#define Uses_TDrawBuffer
+#define Uses_TEvent
+#define Uses_TFrame
+#define Uses_TInputLine
+#define Uses_TKeys
+#define Uses_TLabel
+#define Uses_TListViewer
+#define Uses_TMenuBar
+#define Uses_TMenuItem
+#define Uses_TRect
+#define Uses_TScrollBar
+#define Uses_TStatusDef
+#define Uses_TStatusItem
+#define Uses_TStatusLine
+#define Uses_TSubMenu
+#define Uses_TView
+#define Uses_TWindow
+#include <tvision/tv.h>
+
+#include "connection.h"
+#include <string>
+
+constexpr ushort cmSsh = 100;
+constexpr ushort cmSftp = 101;
+constexpr ushort cmLoadProfile = 102;
+constexpr ushort cmSaveProfile = 103;
+constexpr ushort cmLog = 104;
+constexpr ushort cmColors = 105;
+constexpr ushort cmAbout = 106;
+constexpr ushort cmCopyFile = 107;
+constexpr ushort cmChangeFolder = 108;
+constexpr ushort cmSaveProfileAs = 109;
+constexpr ushort cmEditForwardings = 110;
+constexpr ushort cmStartForwardings = 111;
+constexpr ushort cmRecycle = 112;
+constexpr ushort cmKeyExchange = 120;
+constexpr ushort cmHostKey = 121;
+constexpr ushort cmEncryption = 122;
+constexpr ushort cmIntegrity = 123;
+constexpr ushort cmCompression = 124;
+constexpr ushort fileContext = 107;
+constexpr ushort terminalContext = 108;
+
+std::string displayText(std::string text);
+void logLine(const std::string &text);
+void showError(const std::string &text);
+bool confirm(const std::string &text);
+TWindow *createTerminal(TRect bounds, Session session);
+TWindow *createFileManager(TRect bounds, Session session);
+
+struct DestroyDialog {
+    void operator()(TDialog *dialog) const { TObject::destroy(dialog); }
+};
+using Dialog = std::unique_ptr<TDialog, DestroyDialog>;
+
+TInputLine *addField(TDialog &dialog, int row, const char *label, int limit,
+                     const std::string &initial = {}, bool password = false);
+void addButtons(TDialog &dialog, const char *primary);
+Dialog makeDialog(int width, int height, const char *title);
+void editAlgorithms(AlgorithmGroup group, std::vector<std::string> &selection);
+void editForwardings(std::vector<ForwardRule> &rules);
+TWindow *createForwardingWindow(TRect bounds, Session session, std::vector<ForwardRule> rules);

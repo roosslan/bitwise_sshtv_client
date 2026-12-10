@@ -1,0 +1,501 @@
+#include "ui.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <deque>
+#include <future>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+
+std::deque<std::string> activity;
+size_t logVersion = 0;
+
+class LogView : public TListViewer {
+public:
+    explicit LogView(TRect bounds, TScrollBar *bar) : TListViewer(bounds, 1, nullptr, bar)
+    {
+        growMode = gfGrowHiX | gfGrowHiY;
+        refresh();
+    }
+
+    void getText(char *dest, short item, short maxLen) override
+    {
+        std::snprintf(dest, static_cast<size_t>(maxLen) + 1, "%s", activity.at(item).c_str());
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        if (event.what == evBroadcast && event.message.command == cmTimerExpired)
+            refresh();
+        TListViewer::handleEvent(event);
+    }
+
+private:
+    size_t version = 0;
+
+    void refresh()
+    {
+        if (version == logVersion)
+            return;
+        const bool atEnd = range == 0 || focused >= range - 1;
+        setRange(static_cast<short>(activity.size()));
+        if (atEnd && range)
+            focusItem(range - 1);
+        drawView();
+        version = logVersion;
+    }
+};
+
+class PasswordLine : public TInputLine {
+public:
+    using TInputLine::TInputLine;
+
+    void draw() override
+    {
+        char mask[512];
+        const auto length = std::char_traits<char>::length(data);
+        std::fill_n(mask, length, '*');
+        mask[length] = '\0';
+        auto *secret = std::exchange(data, mask);
+        TInputLine::draw();
+        data = secret;
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        if ((event.what == evCommand &&
+             (event.message.command == cmCopy || event.message.command == cmCut)) ||
+            (event.what == evKeyDown &&
+             (event.keyDown.keyCode == kbCtrlIns || event.keyDown.keyCode == kbCtrlC ||
+              event.keyDown.keyCode == kbCtrlX || event.keyDown.keyCode == kbShiftDel))) {
+            clearEvent(event);
+            return;
+        }
+        TInputLine::handleEvent(event);
+    }
+
+    ~PasswordLine() override { std::fill_n(data, maxLen + 1, '\0'); }
+};
+
+} // namespace
+
+TInputLine *addField(TDialog &dialog, int row, const char *label, int limit,
+                     const std::string &initial, bool password)
+{
+    const TRect bounds(16, row, dialog.size.x - 3, row + 1);
+    auto *input = password ? new PasswordLine(bounds, limit + 1) : new TInputLine(bounds, limit + 1);
+    std::string padded(static_cast<size_t>(limit) + 1, '\0');
+    initial.copy(padded.data(), limit);
+    input->setData(padded.data());
+    dialog.insert(input);
+    dialog.insert(new TLabel(TRect(2, row, 15, row + 1), label, input));
+    return input;
+}
+
+void addButtons(TDialog &dialog, const char *primary)
+{
+    const int row = dialog.size.y - 3;
+    dialog.insert(new TButton(TRect(dialog.size.x - 30, row, dialog.size.x - 16, row + 2),
+                              primary, cmOK, bfDefault));
+    dialog.insert(new TButton(TRect(dialog.size.x - 15, row, dialog.size.x - 3, row + 2),
+                              "Cancel", cmCancel, bfNormal));
+}
+
+Dialog makeDialog(int width, int height, const char *title)
+{
+    Dialog dialog(new TDialog(TRect(0, 0, width, height), title));
+    dialog->options |= ofCentered;
+    return dialog;
+}
+
+namespace {
+
+enum class ConnectionMode { terminal, sftp, forwarding };
+
+class ClientApplication : public TApplication {
+public:
+    ClientApplication() : TProgInit(initStatus, initMenu, initDeskTop)
+    {
+        setTimer(30, 30);
+        logLine("Bitwise SSHTV Client started");
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        TApplication::handleEvent(event);
+        if (event.what == evBroadcast && event.message.command == cmTimerExpired) {
+            finishConnection();
+            return;
+        }
+        if (event.what != evCommand)
+            return;
+
+        try {
+            switch (event.message.command) {
+                case cmSsh: startConnection(ConnectionMode::terminal); break;
+                case cmSftp: startConnection(ConnectionMode::sftp); break;
+                case cmLoadProfile: profileFile(false, false); break;
+                case cmSaveProfile: profileFile(true, false); break;
+                case cmSaveProfileAs: profileFile(true, true); break;
+                case cmEditForwardings: editForwardings(profile.tunnels); break;
+                case cmStartForwardings: startConnection(ConnectionMode::forwarding); break;
+                case cmKeyExchange: case cmHostKey: case cmEncryption: case cmIntegrity: case cmCompression: {
+                    const auto group = event.message.command - cmKeyExchange;
+                    editAlgorithms(static_cast<AlgorithmGroup>(group), profile.algorithms[group]);
+                    break;
+                }
+                case cmLog: showLog(); break;
+                case cmColors: colors(); break;
+                case cmAbout:
+                    messageBox("Bitwise SSHTV Client 0.2.0\nTurbo Vision, libssh and libvterm",
+                               mfInformation | mfOKButton);
+                    break;
+                default: return;
+            }
+        } catch (const std::exception &error) {
+            showError(error.what());
+        }
+        clearEvent(event);
+    }
+
+private:
+    Profile profile;
+    std::future<Session> pending;
+    ConnectionMode pendingMode = ConnectionMode::terminal;
+    std::vector<ForwardRule> pendingRules;
+    std::filesystem::path profilePath;
+    bool completing = false;
+
+    static TMenuBar *initMenu(TRect rect)
+    {
+        rect.b.y = rect.a.y + 1;
+        auto &session = *new TSubMenu("~S~ession", kbAltS)
+            + *new TMenuItem("~S~SH terminal", cmSsh, kbNoKey, hcNoContext, "F2")
+            + *new TMenuItem("SF~T~P file manager", cmSftp, kbNoKey, hcNoContext, "F3")
+            + newLine()
+            + *new TMenuItem("~L~oad profile", cmLoadProfile, kbNoKey, hcNoContext, "F4")
+            + *new TMenuItem("Sa~v~e profile", cmSaveProfile, kbNoKey, hcNoContext, "F6")
+            + *new TMenuItem("Save profile ~a~s...", cmSaveProfileAs, kbShiftF6, hcNoContext, "Shift-F6")
+            + newLine()
+            + *new TMenuItem("Edit port ~f~orwardings", cmEditForwardings, kbNoKey)
+            + *new TMenuItem("Start ~p~ort forwardings", cmStartForwardings, kbNoKey)
+            + *new TMenuItem("Show lo~g~", cmLog, kbNoKey, hcNoContext, "F8")
+            + newLine()
+            + *new TMenuItem("E~x~it", cmQuit, kbAltX, hcNoContext, "Alt-X");
+        auto &options = *new TSubMenu("~O~ptions", kbAltO)
+            + *new TMenuItem("~C~olors", cmColors, kbNoKey)
+            + newLine()
+            + *new TMenuItem("~K~ey exchange", cmKeyExchange, kbNoKey)
+            + *new TMenuItem("~H~ost key", cmHostKey, kbNoKey)
+            + *new TMenuItem("~E~ncryption", cmEncryption, kbNoKey)
+            + *new TMenuItem("~D~ata integrity", cmIntegrity, kbNoKey)
+            + *new TMenuItem("Co~m~pression", cmCompression, kbNoKey);
+        auto &help = *new TSubMenu("~H~elp", kbAltH)
+            + *new TMenuItem("~A~bout", cmAbout, kbNoKey);
+        return new TMenuBar(rect, session + options + help);
+    }
+
+    static TStatusLine *initStatus(TRect rect)
+    {
+        rect.a.y = rect.b.y - 1;
+        auto &defaultKeys = *new TStatusDef(0, 0xffff)
+            + *new TStatusItem("~F2~ SSH", kbF2, cmSsh)
+            + *new TStatusItem("~F3~ SFTP", kbF3, cmSftp)
+            + *new TStatusItem("~F4~ Load", kbF4, cmLoadProfile)
+            + *new TStatusItem("~F6~ Save", kbF6, cmSaveProfile)
+            + *new TStatusItem("~F8~ Log", kbF8, cmLog)
+            + *new TStatusItem("~F10~ Menu", kbF10, cmMenu)
+            + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit)
+            + *new TStatusItem(nullptr, kbAltF3, cmClose);
+        auto &fileKeys = *new TStatusDef(fileContext, fileContext)
+            + *new TStatusItem("~F5~ Copy", kbF5, cmCopyFile)
+            + *new TStatusItem("~F7~ Folder", kbF7, cmChangeFolder)
+            + *new TStatusItem("~F8~ Trash", kbF8, cmRecycle)
+            + *new TStatusItem("~F10~ Menu", kbF10, cmMenu)
+            + *new TStatusItem("~Alt-F3~ Close", kbAltF3, cmClose)
+            + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit);
+        auto &terminalKeys = *new TStatusDef(terminalContext, terminalContext)
+            + *new TStatusItem("~Ctrl-F8~ Log", kbCtrlF8, cmLog)
+            + *new TStatusItem("~Alt-F10~ Menu", kbAltF10, cmMenu)
+            + *new TStatusItem("~Alt-F3~ Close", kbAltF3, cmClose)
+            + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit);
+        return new TStatusLine(rect, fileKeys + terminalKeys + defaultKeys);
+    }
+
+    bool editProfile(const char *title, const char *action)
+    {
+        auto dialog = makeDialog(62, 14, title);
+        auto *host = addField(*dialog, 2, "~H~ost", 255, profile.host);
+        auto *user = addField(*dialog, 4, "~U~ser", 255, profile.user);
+        auto *port = addField(*dialog, 6, "~P~ort", 5, std::to_string(profile.port));
+        auto *key = addField(*dialog, 8, "Private ~k~ey", 1023, profile.identity);
+        addButtons(*dialog, action);
+        host->select();
+
+        while (deskTop->execView(dialog.get()) == cmOK) {
+            int number = 0;
+            const auto end = port->data + std::char_traits<char>::length(port->data);
+            const auto parsed = std::from_chars(port->data, end, number);
+            if (parsed.ec != std::errc{} || parsed.ptr != end)
+                number = 0;
+            Profile edited = profile;
+            edited.host = host->data;
+            edited.user = user->data;
+            edited.identity = key->data;
+            edited.port = number;
+            try {
+                validate(edited);
+                profile = std::move(edited);
+                return true;
+            } catch (const std::exception &error) {
+                showError(error.what());
+            }
+        }
+        return false;
+    }
+
+    void profileFile(bool save, bool saveAs)
+    {
+        if (save && !editProfile("Save server profile", !saveAs && !profilePath.empty() ? "Save" : "Next"))
+            return;
+        if (save && !saveAs && !profilePath.empty()) {
+            writeProfile(profilePath);
+            return;
+        }
+        auto dialog = makeDialog(62, 8, save ? "Save TOML profile as" : "Load TOML profile");
+        auto *file = addField(*dialog, 2, "~F~ile path", 1023,
+                              save ? profilePath.u8string() : std::string{});
+        addButtons(*dialog, save ? "Save" : "Load");
+        file->select();
+        while (deskTop->execView(dialog.get()) == cmOK) {
+            try {
+                if (!*file->data)
+                    throw std::runtime_error("Enter the TOML profile path.");
+                auto path = std::filesystem::u8path(file->data);
+                if (save && !path.has_extension())
+                    path += ".toml";
+                if (save) {
+                    if (std::filesystem::exists(path) && !confirm("Replace this profile?"))
+                        continue;
+                    writeProfile(path);
+                } else {
+                    profile = loadProfile(path);
+                    profilePath = path;
+                    logLine("Loaded profile for " + profile.host);
+                    messageBox(("Loaded profile for " + profile.host + ".").c_str(),
+                               mfInformation | mfOKButton);
+                }
+                return;
+            } catch (const std::exception &error) {
+                showError(error.what());
+            }
+        }
+    }
+
+    void writeProfile(const std::filesystem::path &path)
+    {
+        saveProfile(path, profile);
+        profilePath = path;
+        logLine("Saved profile for " + profile.host);
+        messageBox("Profile saved.", mfInformation | mfOKButton);
+    }
+
+    void startConnection(ConnectionMode mode)
+    {
+        if (pending.valid() || completing) {
+            showError("A connection is already being established.");
+            return;
+        }
+        if (mode == ConnectionMode::forwarding && profile.tunnels.empty()) {
+            showError("Add at least one rule in Session > Edit port forwardings.");
+            return;
+        }
+        const char *title = mode == ConnectionMode::sftp ? "SFTP connection" :
+            mode == ConnectionMode::forwarding ? "Port forwardings connection" : "SSH connection";
+        if (!editProfile(title, "Connect"))
+            return;
+        pendingMode = mode;
+        pendingRules = mode == ConnectionMode::forwarding ? profile.tunnels : std::vector<ForwardRule>{};
+        logLine("Connecting to " + profile.host + ":" + std::to_string(profile.port));
+        pending = std::async(std::launch::async, connectTo, profile);
+    }
+
+    void finishConnection()
+    {
+        if (completing || !pending.valid() ||
+            pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return;
+
+        completing = true;
+        try {
+            auto session = pending.get();
+            if (verifyHost(session.get()) && authenticate(session.get())) {
+                auto bounds = deskTop->getExtent();
+                TWindow *window = nullptr;
+                const char *message = nullptr;
+                switch (pendingMode) {
+                    case ConnectionMode::terminal:
+                        window = createTerminal(bounds, std::move(session));
+                        message = "SSH terminal opened";
+                        break;
+                    case ConnectionMode::sftp:
+                        window = createFileManager(bounds, std::move(session));
+                        message = "SFTP file manager opened";
+                        break;
+                    case ConnectionMode::forwarding:
+                        window = createForwardingWindow(bounds, std::move(session), std::move(pendingRules));
+                        message = "Port forwarding session opened";
+                        break;
+                }
+                if (auto *view = validView(window)) {
+                    deskTop->insert(view);
+                    logLine(message);
+                }
+            } else {
+                logLine("Connection cancelled");
+            }
+        } catch (const std::exception &error) {
+            showError(error.what());
+        }
+        completing = false;
+    }
+
+    bool verifyHost(ssh_session session)
+    {
+        switch (ssh_session_is_known_server(session)) {
+            case SSH_KNOWN_HOSTS_OK: return true;
+            case SSH_KNOWN_HOSTS_NOT_FOUND:
+            case SSH_KNOWN_HOSTS_UNKNOWN:
+                if (!confirm("Verify this server key fingerprint before trusting it:\n" +
+                             hostFingerprint(session) + "\nTrust and save this key?"))
+                    return false;
+                if (ssh_session_update_known_hosts(session) != SSH_OK)
+                    sshFailure(session, "Could not save the trusted server key");
+                logLine("Accepted new server key");
+                return true;
+            case SSH_KNOWN_HOSTS_CHANGED:
+            case SSH_KNOWN_HOSTS_OTHER:
+                throw std::runtime_error("The server key differs from known_hosts. Connection refused.");
+            default:
+                sshFailure(session, "Could not verify the server key");
+        }
+    }
+
+    bool authenticate(ssh_session session)
+    {
+        const int unauthenticated = ssh_userauth_none(session, nullptr);
+        if (unauthenticated == SSH_AUTH_SUCCESS)
+            return true;
+        if (unauthenticated == SSH_AUTH_ERROR)
+            sshFailure(session, "Could not begin SSH authentication");
+
+        const int methods = ssh_userauth_list(session, nullptr);
+        if (methods & SSH_AUTH_METHOD_PUBLICKEY) {
+            if (ssh_userauth_publickey_auto(session, nullptr, nullptr) == SSH_AUTH_SUCCESS)
+                return true;
+        }
+
+        const int remaining = ssh_userauth_list(session, nullptr);
+        if (!(remaining & SSH_AUTH_METHOD_PASSWORD))
+            throw std::runtime_error("SSH authentication requires an available private key or password.");
+        auto dialog = makeDialog(57, 8, "SSH authentication");
+        auto *password = static_cast<PasswordLine *>(
+            addField(*dialog, 2, "~P~assword", 511, {}, true));
+        addButtons(*dialog, "Sign in");
+        password->select();
+        while (deskTop->execView(dialog.get()) == cmOK) {
+            const int result = ssh_userauth_password(session, nullptr, password->data);
+            std::fill_n(password->data, password->maxLen + 1, '\0');
+            char blank[512]{};
+            password->setData(blank);
+            if (result == SSH_AUTH_SUCCESS)
+                return true;
+            if (result == SSH_AUTH_ERROR)
+                sshFailure(session, "SSH authentication failed");
+            showError("The server rejected the password.");
+        }
+        return false;
+    }
+
+    void showLog()
+    {
+        auto bounds = deskTop->getExtent();
+        bounds.grow(-2, -1);
+        auto *window = new TWindow(bounds, "Current log", wnNoNumber);
+        const auto size = window->size;
+        auto *bar = new TScrollBar(TRect(size.x - 1, 1, size.x, size.y - 1));
+        bar->growMode = gfGrowLoX | gfGrowHiX | gfGrowHiY;
+        window->insert(bar);
+        window->insert(new LogView(TRect(1, 1, size.x - 1, size.y - 1), bar));
+        if (auto *view = validView(window))
+            deskTop->insert(view);
+    }
+
+    void colors()
+    {
+        auto &groups = *new TColorGroup("Desktop") + *new TColorItem("Background", 1) +
+            (*new TColorGroup("Menus and status") +
+                *new TColorItem("Normal", 2) + *new TColorItem("Disabled", 3) +
+                *new TColorItem("Shortcut", 4) + *new TColorItem("Selected", 5) +
+                *new TColorItem("Selected disabled", 6) + *new TColorItem("Selected shortcut", 7)) +
+            (*new TColorGroup("Dialogs") +
+                *new TColorItem("Frame/background", 33) + *new TColorItem("Text", 37) +
+                *new TColorItem("Label", 38) + *new TColorItem("Normal button", 41) +
+                *new TColorItem("Default button", 42) + *new TColorItem("Input", 50));
+        auto *dialog = new TColorDialog(static_cast<TPalette *>(nullptr), &groups);
+        if (validView(dialog)) {
+            dialog->setData(&getPalette());
+            if (deskTop->execView(dialog) == cmOK) {
+                getPalette() = *dialog->pal;
+                redraw();
+            }
+            destroy(dialog);
+        }
+    }
+};
+
+} // namespace
+
+std::string displayText(std::string text)
+{
+    for (char &ch : text) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 32 || byte == 127)
+            ch = '?';
+    }
+    return text;
+}
+
+void logLine(const std::string &text)
+{
+    if (activity.size() >= 500)
+        activity.pop_front();
+    activity.push_back(displayText(text));
+    ++logVersion;
+}
+
+void showError(const std::string &text)
+{
+    logLine(text);
+    messageBox(displayText(text).c_str(), mfError | mfOKButton);
+}
+
+bool confirm(const std::string &text)
+{
+    return messageBox(text.c_str(), mfConfirmation | mfYesButton | mfNoButton) == cmYes;
+}
+
+int main()
+{
+    if (ssh_init() != SSH_OK)
+        return 1;
+    {
+        ClientApplication app;
+        app.run();
+    }
+    ssh_finalize();
+}

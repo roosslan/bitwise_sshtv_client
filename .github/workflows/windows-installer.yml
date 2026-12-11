@@ -8,6 +8,8 @@ permissions:
 jobs:
   windows-installer:
     runs-on: windows-2022
+    outputs:
+      version: ${{ steps.build.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -21,3 +23,36 @@ jobs:
           name: bitwise-sshtv-${{ steps.build.outputs.version }}-windows-x64
           path: build/ci/dist/*-Setup.exe
           if-no-files-found: error
+
+  publish-release:
+    if: github.ref_type == 'branch'
+    needs: windows-installer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: bitwise-sshtv-${{ needs.windows-installer.outputs.version }}-windows-x64
+          path: release
+      - name: Publish installer on GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.windows-installer.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          asset="release/Bitwise-SSHTV-${VERSION}-win-x64-Setup.exe"
+          test -f "$asset"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+              grep -Fxq "${asset##*/}" || gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
+          else
+            flags=(--latest)
+            if [[ "$GITHUB_REF_NAME" != trunk ]]; then
+              flags=(--prerelease --latest=false)
+            fi
+            gh release create "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Bitwise SSHTV Client $VERSION" --generate-notes "${flags[@]}"
+          fi

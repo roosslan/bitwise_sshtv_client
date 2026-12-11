@@ -10,6 +10,12 @@
 #define Uses_TDialog
 #define Uses_TDrawBuffer
 #define Uses_TEvent
+#define Uses_TFileDialog
+#define Uses_TFileList
+#define Uses_TFileInputLine
+#define Uses_TFileCollection
+#define Uses_TSearchRec
+#define Uses_TStaticText
 #define Uses_TFrame
 #define Uses_TInputLine
 #define Uses_TKeys
@@ -77,3 +83,30 @@ Dialog makeDialog(int width, int height, const char *title);
 void editAlgorithms(AlgorithmGroup group, std::vector<std::string> &selection);
 void editForwardings(std::vector<ForwardRule> &rules);
 TWindow *createForwardingWindow(TRect bounds, Session session, std::vector<ForwardRule> rules);
+class CyanWindow : public TWindow {
+public:
+    CyanWindow(TRect bounds, const std::string &title, bool blue = false) :
+        TWindowInit(initFrame), TWindow(bounds, title.c_str(), wnNoNumber), blue(blue) {}
+
+    TColorAttr mapColor(uchar index) override
+    {
+        const TColorRGB foreground(blue ? 0xF2F2F2 : 0x101010);
+        const TColorRGB background(blue ? 0x0037DA : 0x3A96DD);
+        const TColorRGB highlight(blue ? 0x264E9B : 0x0037DA);
+        if (index == 3 || index == 7)
+            return TColorAttr(TColorRGB(0xF2F2F2), highlight);
+        return TColorAttr(foreground, background);
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        if (event.what == evKeyDown && event.keyDown.keyCode == kbEsc) {
+            clearEvent(event);
+            close();
+            return;
+        }
+        TWindow::handleEvent(event);
+    }
+private:
+    bool blue;
+};

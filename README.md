@@ -1,59 +1,48 @@
 # Bitwise SSHTV Client
 
-Текстовый SSH/SFTP-клиент на C++17 для Windows 10/11 x64 и Linux.
-Интерфейс использует Turbo Vision. SSH и SFTP работают через libssh,
-терминал внутри окна — через libvterm.
+A C++17 terminal-based SSH and SFTP client for Windows 10/11 x64 and Linux. The interface uses [magiblot Turbo Vision](https://github.com/magiblot/tvision), SSH and SFTP use libssh, and the embedded terminal uses libvterm.
 
-## Управление
+## Using the client
 
-- **F2** открывает SSH-терминал. После входа **Ctrl+F3** в терминале или **Session → SFTP file manager** открывает двухпанельный SFTP на том же SSH-соединении.
-- **F4** загружает TOML-профиль. **F6** сохраняет его в текущий файл, а **Shift+F6** открывает Save profile as…
-- **F8** открывает журнал. В активном SSH-окне для журнала используется **Ctrl+F8**.
-- **Options → Colors** открывает штатный редактор палитры Turbo Vision для приложения.
-  Терминал по умолчанию использует зелёный RGB(0, 255, 0) на чёрном фоне и отображает
-  цвета, которые задают удалённые программы.
-- **Help → About** показывает сведения о версии.
-- В SFTP локальные файлы слева, сервер справа. **Tab** меняет панель, **Enter** открывает каталог,
-  **Ctrl+F7** переходит по введённому пути. **Insert** отмечает позицию.
-- **F3** открывает просмотр, **F4** запускает vi, **F5** копирует, **F6** переименовывает или
-  перемещает, **F7** создаёт каталог, **F8** удаляет, **F10** закрывает SFTP. Эти команды
-  показаны в нижней строке. Копирование, перемещение и удаление используют отмеченные
-  позиции либо текущую строку. Слева удаление отправляет в корзину, справа удаляет на
-  сервере с подтверждением. Для локального редактирования нужен vi в PATH, для удалённого
-  — vi на сервере. На Windows также подходит vim.exe в PATH.
+- **F2** opens an SSH terminal. After signing in, **Ctrl+F3** or **Session → SFTP file manager** opens SFTP on the same connection.
+- **F4** loads a TOML profile. **F6** saves the current profile. **Shift+F6** opens **Save profile as...**, where **Browse...** opens the standard Turbo Vision file dialog. In its file list, **Backspace** opens the parent directory. Saving uses the current host, port, user, and key path. At startup, the client restores the last named profile or the Host, User, and Port of the last connection entered without a saved profile.
+- **F8** opens the log. In the SSH terminal, use **Ctrl+F8**. **Esc** closes the log and file preview.
+- **Options → Colors** opens the standard Turbo Vision palette editor. The terminal starts with RGB(0, 255, 0) text on black and honors colors set by remote applications.
+- **Help → About** shows the version.
 
-При первом подключении приложение показывает SHA-256 отпечаток ключа сервера.
-Подтверждённый ключ записывается в стандартный для libssh файл `known_hosts`.
-Пароль вводится в приложении и не сохраняется в TOML.
-Пример профиля:
+In SFTP, local files are on the left and remote files are on the right. Both panels show names, sizes, and modification dates. **Tab** switches panels, **Enter** opens a directory, **Ctrl+F7** opens a path, and **Insert** marks an item.
+
+| Key | SFTP command |
+| --- | --- |
+| F3 | Preview a file |
+| F4 | Edit with vi |
+| F5 | Copy |
+| F6 | Rename or move |
+| F7 | Create a directory |
+| F8 | Delete |
+| F10 | Close SFTP |
+
+Copy, move, and delete use marked items or the focused row. Local deletion uses the system Trash. Remote deletion asks for confirmation before removing items on the server. Copies run in the background and report filename conflicts. Local editing uses vi on PATH, with vim.exe as a fallback on Windows. Remote editing uses vi on the server.
+
+## Profiles, algorithms, and port forwarding
+
+On the first connection, the client displays the server key's SHA-256 fingerprint. Confirmed keys are stored in the libssh known_hosts file. Passwords are entered interactively. The optional identity field stores the path to a private key.
+
+**Options** contains **Key exchange**, **Host key**, **Encryption**, **Data integrity**, and **Compression**. **Space** toggles an algorithm, **Up** and **Down** set preference order, and **Reset** restores libssh defaults. Saving a profile writes all explicitly selected groups to the TOML `[algorithms]` table in preference order. An empty selection uses the defaults for that group. Available algorithms depend on the libssh build.
+
+Use **Session → Edit port forwardings** to add C2S and S2C rules, then save the profile. **Session → Start port forwardings** opens a separate SSH session and shows the listener status. Close its window to stop the listeners. S2C requires permission for remote forwarding on the server. New listeners default to 127.0.0.1.
 
 ```toml
 host = 'server.example.net'
 user = 'admin'
 port = 22
 identity = ''
-```
 
-В `identity` можно указать путь к закрытому ключу. Текущая версия поддерживает
-пароль и ключ, доступный libssh без интерактивного запроса парольной фразы.
-Копирование файлов и каталогов SFTP выполняется в фоне. При совпадении имени передача останавливается с сообщением.
-
-## Алгоритмы и проброс портов
-
-В **Options** находятся **Key exchange**, **Host key**, **Encryption**,
-**Data integrity** и **Compression**. Пробел меняет выбор, Up и Down
-задают порядок предпочтения. Reset возвращает настройки по умолчанию libssh.
-Доступность алгоритмов определяется библиотекой в текущей сборке.
-
-В **Session → Edit port forwardings** добавьте правила, затем сохраните профиль.
-**Session → Start port forwardings** подключается по SSH и показывает состояние
-слушателей в отдельном окне. Чтобы остановить слушатели, закройте окно. Терминал
-и SFTP можно открывать параллельно. Для S2C SSH-сервер должен разрешать удалённый
-проброс. По умолчанию новые слушатели привязаны к 127.0.0.1.
-
-```toml
 [algorithms]
 key_exchange = ['curve25519-sha256', 'curve25519-sha256@libssh.org']
+host_key = ['ssh-ed25519']
+encryption = ['aes256-ctr', 'aes128-ctr']
+data_integrity = ['hmac-sha2-256']
 compression = ['none', 'zlib@openssh.com']
 
 [[forwardings]]
@@ -71,15 +60,13 @@ target_host = '127.0.0.1'
 target_port = 3000
 ```
 
-## Сборка
+## Building
 
-Сборка скачивает зафиксированную ревизию Turbo Vision и исходники libvterm.
-Для локальной рабочей копии Turbo Vision укажите `-DTVISION_SOURCE_DIR=путь`.
-Если системный toml++ не найден, CMake загрузит его исходники.
+On both Windows and Linux, CMake fetches the pinned Turbo Vision source from the [ru1la/tvision fork](https://gitlab.com/ru1la/tvision) of [magiblot/tvision](https://github.com/magiblot/tvision). The pinned revision is `b5fc1e50dcc2da062d72f43eb3662894d25aaf30`. To supply a local checkout, pass `-DTVISION_SOURCE_DIR=/path/to/tvision` to CMake. CMake also fetches libvterm and fetches toml++ when it cannot find a system package.
 
 ### Windows 10/11 x64
 
-Нужны Visual Studio 2022 с компонентами C++, CMake и vcpkg.
+Install Visual Studio 2022 with the C++ workload and Windows SDK, CMake, Git, and vcpkg. Keep the automatic Turbo Vision download or add `-DTVISION_SOURCE_DIR=C:/path/to/tvision` to the configure command below.
 
 ```powershell
 vcpkg install 'libssh[zlib]:x64-windows-static-md' tomlplusplus:x64-windows-static-md
@@ -88,26 +75,25 @@ cmake --build build --config Release
 .\build\Release\bitwise_sshtv.exe
 ```
 
-Готовая локальная сборка хранится в `bin/bitwise_sshtv.exe`. Каталог `bin`
-исключён из Git.
+Local distributable builds can be kept in the Git-ignored `bin/` directory.
 
-### Debian и CentOS Stream
+### Debian and CentOS Stream
 
-Debian 12 или новее:
+Keep the automatic Turbo Vision download or add `-DTVISION_SOURCE_DIR=/path/to/tvision` to the configure command below. Turbo Vision uses ncurses on Linux.
+
+Debian 12 or later:
 
 ```sh
 sudo apt install build-essential cmake git pkg-config libncurses-dev libssh-dev libtomlplusplus-dev libglib2.0-dev
 ```
 
-На CentOS Stream 9 или новее нужны GCC с C++17, CMake, Git, pkgconf, ncurses-devel
-libssh-devel и glib2-devel. Если пакет разработки отсутствует в подключённых репозиториях
-CentOS Stream, используйте репозиторий CRB.
+CentOS Stream 9 or later:
 
 ```sh
 sudo dnf install gcc gcc-c++ cmake git pkgconf-pkg-config ncurses-devel libssh-devel glib2-devel
 ```
 
-Далее на обеих системах:
+Enable CRB if your CentOS Stream repository configuration requires it for development packages. Then configure and build:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -115,19 +101,10 @@ cmake --build build --parallel
 ./build/bitwise_sshtv
 ```
 
-## Сборки при push
+## Windows installers and releases
 
-GitHub Actions и GitLab CI используют общий сценарий `ci/build-windows.ps1`. Каждый
-push запускает сборку Windows x64 и публикует однофайловый установщик в артефактах
-задания. Установщик собирается через cabxp64_installer v1.0.0 по проекту
-`installer/bitwise_sshtv.xsp`. Версия в About и в установщике совпадает.
+GitHub Actions and GitLab CI run `ci/build-windows.ps1` on push. The script builds a Windows x64 client and creates a single-file installer using [cabxp64_installer](https://github.com/roosslan/cabxp64_installer) v1.0.0 and `installer/bitwise_sshtv.xsp`. Both platforms publish a job artifact. GitHub also publishes the installer under Releases on branch pushes. Builds from `trunk` are releases and builds from other branches are prereleases.
 
-Minor равен базовому minor из `CMakeLists.txt` плюс номер запуска на конкретной
-площадке, patch равен нулю. При базовой версии 0.2.0 первый запуск даёт 0.3.0,
-следующий — 0.4.0. Повторный запуск задания сохраняет версию. Нумерация GitHub
-и GitLab независимая.
+The minor version is the base minor in `CMakeLists.txt` plus the platform's run number, and the patch is zero. With a base of 0.2.0, the first two runs produce 0.3.0 and 0.4.0. A rerun keeps the same version. GitHub and GitLab have independent counters.
 
-GitHub использует образ `windows-2022`. GitLab.com использует
-`saas-windows-medium-amd64`. Для собственного GitLab Runner замените тег
-в `.gitlab-ci.yml`. На раннере нужны Git, PowerShell 7, CMake и Visual Studio
-2022 с компонентами C++ и Windows SDK.
+GitHub uses `windows-2022` and GitLab.com uses `saas-windows-medium-amd64`. For a self-hosted GitLab Windows runner, update the tag in `.gitlab-ci.yml`. The runner needs Git, PowerShell 7, CMake, and Visual Studio 2022 with the C++ workload and Windows SDK.

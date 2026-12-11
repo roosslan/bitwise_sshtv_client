@@ -1,10 +1,16 @@
 #include "ui.h"
+#include <tvision/compat/borland/dos.h>
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <deque>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string_view>
 #include <future>
 #include <stdexcept>
 #include <utility>
@@ -13,6 +19,100 @@ namespace {
 
 std::deque<std::string> activity;
 size_t logVersion = 0;
+
+class ParentFirstFiles : public TFileCollection {
+public:
+    explicit ParentFirstFiles(ccIndex capacity) : TFileCollection(capacity, 5) {}
+
+private:
+    int compare(void *left, void *right) override
+    {
+        const auto &a = *static_cast<const TSearchRec *>(left);
+        const auto &b = *static_cast<const TSearchRec *>(right);
+        const bool aParent = std::strcmp(a.name, "..") == 0;
+        const bool bParent = std::strcmp(b.name, "..") == 0;
+        if (aParent != bParent)
+            return aParent ? -1 : 1;
+        const int byName = std::strcmp(a.name, b.name);
+        if (byName == 0)
+            return 0;
+        const bool aDirectory = (a.attr & FA_DIREC) != 0;
+        const bool bDirectory = (b.attr & FA_DIREC) != 0;
+        return aDirectory != bDirectory ? (aDirectory ? 1 : -1) : byName;
+    }
+};
+
+class ProfileBrowser : public TFileDialog {
+public:
+    ProfileBrowser() : TWindowInit(initFrame),
+        TFileDialog("*.toml", "Choose TOML profile path", "~F~ile name", fdOKButton, 1)
+    {
+        putParentFirst();
+    }
+
+    Boolean valid(ushort command) override
+    {
+        const auto result = TFileDialog::valid(command);
+        if (!result)
+            putParentFirst();
+        return result;
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        if (event.what == evKeyDown && event.keyDown.keyCode == kbBack && current == fileList) {
+            clearEvent(event);
+            if (hasParent()) {
+                char parent[MAXPATH] = "..";
+                fileName->setData(parent);
+                endModal(cmFileOpen);
+            }
+            return;
+        }
+        TFileDialog::handleEvent(event);
+    }
+
+private:
+    bool hasParent() const
+    {
+        auto *files = fileList->list();
+        return files && files->getCount() > 0 &&
+            std::strcmp(files->at(0)->name, "..") == 0;
+    }
+
+    void putParentFirst()
+    {
+        auto *files = fileList->list();
+        if (!files || files->getCount() < 2 || hasParent() ||
+            std::strcmp(files->at(files->getCount() - 1)->name, "..") != 0)
+            return;
+
+        auto *ordered = new ParentFirstFiles(files->getCount());
+        for (ccIndex i = 0; i < files->getCount(); ++i)
+            ordered->insert(files->at(i));
+        files->removeAll();
+        fileList->newList(ordered);
+    }
+};
+
+std::filesystem::path lastProfileState()
+{
+    namespace fs = std::filesystem;
+    fs::path directory;
+#ifdef _WIN32
+    if (const auto *appData = _wgetenv(L"APPDATA"); appData && *appData)
+        directory = appData;
+    else if (const auto *localAppData = _wgetenv(L"LOCALAPPDATA"); localAppData && *localAppData)
+        directory = localAppData;
+#else
+    if (const auto *config = std::getenv("XDG_CONFIG_HOME"); config && *config &&
+        fs::path(config).is_absolute())
+        directory = config;
+    else if (const auto *home = std::getenv("HOME"); home && *home)
+        directory = fs::path(home) / ".config";
+#endif
+    return directory.empty() ? fs::path{} : directory / "bitwise-sshtv" / "last-profile";
+}
 
 class LogView : public TListViewer {
 public:
@@ -123,6 +223,7 @@ public:
         setTimer(30, 30);
         disableCommand(cmSftp);
         logLine("Bitwise SSHTV Client started");
+        restoreLastProfile();
     }
 
     void handleEvent(TEvent &event) override
@@ -172,6 +273,7 @@ private:
     ConnectionMode pendingMode = ConnectionMode::terminal;
     std::vector<ForwardRule> pendingRules;
     std::filesystem::path profilePath;
+    bool restoreNamedProfile = false;
     bool completing = false;
 
     static TMenuBar *initMenu(TRect rect)
@@ -270,22 +372,65 @@ private:
 
     void profileFile(bool save, bool saveAs)
     {
-        if (save && !editProfile("Save server profile", !saveAs && !profilePath.empty() ? "Save" : "Next"))
-            return;
+        if (save)
+            validate(profile);
         if (save && !saveAs && !profilePath.empty()) {
             writeProfile(profilePath);
             return;
         }
-        auto dialog = makeDialog(62, 8, save ? "Save TOML profile as" : "Load TOML profile");
+        class ProfilePathDialog : public TDialog {
+        public:
+            static constexpr ushort browseCommand() { return 146; }
+
+            explicit ProfilePathDialog(const char *title) :
+                TWindowInit(initFrame), TDialog(TRect(0, 0, 62, 8), title)
+            {
+                options |= ofCentered;
+            }
+
+            void handleEvent(TEvent &event) override
+            {
+                if (event.what == evCommand && event.message.command == browseCommand()) {
+                    clearEvent(event);
+                    endModal(browseCommand());
+                    return;
+                }
+                TDialog::handleEvent(event);
+            }
+        };
+
+        auto *pathDialog = new ProfilePathDialog(save ? "Save TOML profile as" : "Load TOML profile");
+        const Dialog dialog(pathDialog);
         auto *file = addField(*dialog, 2, "~F~ile path", 1023,
                               save ? profilePath.u8string() : std::string{});
+        if (save)
+            dialog->insert(new TButton(TRect(3, 5, 17, 7), "~B~rowse...",
+                                       pathDialog->browseCommand(), bfNormal));
         addButtons(*dialog, save ? "Save" : "Load");
         file->select();
-        while (deskTop->execView(dialog.get()) == cmOK) {
+        while (true) {
+            const auto command = deskTop->execView(dialog.get());
+            if (command == pathDialog->browseCommand()) {
+                auto *picker = new ProfileBrowser();
+                const Dialog pickerOwner(picker);
+                const auto pickedCommand = deskTop->execView(picker);
+                if (pickedCommand == cmFileOpen || pickedCommand == cmOK) {
+                    char picked[std::max<size_t>(MAXPATH, 1024)]{};
+                    picker->getFileName(picked);
+                    if (std::char_traits<char>::length(picked) > static_cast<size_t>(file->maxLen))
+                        showError("The selected profile path is too long.");
+                    else
+                        file->setData(picked);
+                }
+                file->select();
+                continue;
+            }
+            if (command != cmOK)
+                return;
             try {
                 if (!*file->data)
                     throw std::runtime_error("Enter the TOML profile path.");
-                auto path = std::filesystem::u8path(file->data);
+                auto path = std::filesystem::absolute(std::filesystem::u8path(file->data));
                 if (save && !path.has_extension())
                     path += ".toml";
                 if (save) {
@@ -295,6 +440,8 @@ private:
                 } else {
                     profile = loadProfile(path);
                     profilePath = path;
+                    restoreNamedProfile = true;
+                    rememberLastProfile();
                     logLine("Loaded profile for " + profile.host);
                     messageBox(("Loaded profile for " + profile.host + ".").c_str(),
                                mfInformation | mfOKButton);
@@ -306,10 +453,80 @@ private:
         }
     }
 
+    void restoreLastProfile()
+    {
+        try {
+            const auto state = lastProfileState();
+            if (state.empty())
+                return;
+            std::ifstream input(state, std::ios::binary);
+            const std::string saved{std::istreambuf_iterator<char>(input), {}};
+            if (!saved.empty()) {
+                try {
+                    const auto path = std::filesystem::u8path(saved);
+                    profile = loadProfile(path);
+                    profilePath = path;
+                    restoreNamedProfile = true;
+                    logLine("Restored last profile for " + profile.host);
+                    return;
+                } catch (const std::exception &error) {
+                    logLine(std::string("Could not restore the last profile: ") + error.what());
+                }
+            }
+
+            const auto fallback = state.parent_path() / "last-connection.toml";
+            if (std::filesystem::exists(fallback)) {
+                profile = loadProfile(fallback);
+                logLine("Restored last connection fields for " + profile.host);
+            }
+        } catch (const std::exception &error) {
+            logLine(std::string("Could not restore connection fields: ") + error.what());
+        }
+    }
+
+    void rememberLastProfile(bool useNamedProfile = true)
+    {
+        try {
+            const auto state = lastProfileState();
+            if (state.empty())
+                return;
+            const auto folder = state.parent_path();
+            std::filesystem::create_directories(folder);
+            Profile connectionFields;
+            connectionFields.host = profile.host;
+            connectionFields.user = profile.user;
+            connectionFields.port = profile.port;
+            saveProfile(folder / "last-connection.toml", connectionFields);
+            auto staging = folder / ".last-profile";
+            for (unsigned index = 1; !std::filesystem::create_directory(staging); ++index)
+                staging = folder / (".last-profile-" + std::to_string(index));
+            const auto temporary = staging / "path";
+            std::error_code ignored;
+            try {
+                std::ofstream output(temporary, std::ios::binary);
+                if (useNamedProfile)
+                    output << profilePath.u8string();
+                output.close();
+                if (!output)
+                    throw std::runtime_error("Could not write the profile path.");
+                std::filesystem::rename(temporary, state);
+            } catch (...) {
+                std::filesystem::remove(temporary, ignored);
+                std::filesystem::remove(staging, ignored);
+                throw;
+            }
+            std::filesystem::remove(staging, ignored);
+        } catch (const std::exception &error) {
+            logLine(std::string("Could not remember the last profile: ") + error.what());
+        }
+    }
+
     void writeProfile(const std::filesystem::path &path)
     {
         saveProfile(path, profile);
         profilePath = path;
+        restoreNamedProfile = true;
+        rememberLastProfile();
         logLine("Saved profile for " + profile.host);
         messageBox("Profile saved.", mfInformation | mfOKButton);
     }
@@ -326,8 +543,17 @@ private:
         }
         const char *title = mode == ConnectionMode::forwarding ?
             "Port forwardings connection" : "SSH connection";
+        const auto previousHost = profile.host;
+        const auto previousUser = profile.user;
+        const auto previousPort = profile.port;
+        const auto previousIdentity = profile.identity;
         if (!editProfile(title, "Connect"))
             return;
+        const bool sameEndpoint = profile.host == previousHost && profile.user == previousUser &&
+            profile.port == previousPort && profile.identity == previousIdentity;
+        // An edited endpoint stays a draft until the user saves it as a named profile.
+        restoreNamedProfile = sameEndpoint && restoreNamedProfile;
+        rememberLastProfile(restoreNamedProfile);
         pendingMode = mode;
         pendingRules = mode == ConnectionMode::forwarding ? profile.tunnels : std::vector<ForwardRule>{};
         logLine("Connecting to " + profile.host + ":" + std::to_string(profile.port));
@@ -473,7 +699,7 @@ private:
     {
         auto bounds = deskTop->getExtent();
         bounds.grow(-2, -1);
-        auto *window = new TWindow(bounds, "Current log", wnNoNumber);
+        auto *window = new CyanWindow(bounds, "Current log");
         const auto size = window->size;
         auto *bar = new TScrollBar(TRect(size.x - 1, 1, size.x, size.y - 1));
         bar->growMode = gfGrowLoX | gfGrowHiX | gfGrowHiY;

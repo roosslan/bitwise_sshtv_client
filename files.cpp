@@ -18,6 +18,8 @@ extern char **environ;
 #include <cerrno>
 #include <set>
 #include <cstdio>
+#include <ctime>
+#include <optional>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -35,6 +37,8 @@ struct Entry {
     std::string name;
     bool directory = false;
     bool regular = false;
+    std::optional<uintmax_t> bytes;
+    std::optional<std::time_t> modified;
 };
 
 struct SftpDeleter {
@@ -71,6 +75,70 @@ constexpr TColorRGB statusGray(0xCCCCCC);
 constexpr TColorAttr panelTitle(panelWhite, panelBlue);
 constexpr TColorAttr panelStatus(TColorRGB(0x000000), statusGray);
 
+struct FileColumns {
+    explicit FileColumns(int width) :
+        dateWidth(12),
+        sizeWidth(width >= 50 ? 15 : width >= 38 ? 12 : 8),
+        sizeStart(width - dateWidth - sizeWidth - 1),
+        dateStart(width - dateWidth)
+    {}
+
+    const int dateWidth;
+    int sizeWidth;
+    int sizeStart;
+    int dateStart;
+};
+
+std::string displaySize(const Entry &entry)
+{
+    if (entry.name == "..")
+        return {};
+    if (entry.directory)
+        return "<DIR>";
+    if (!entry.bytes)
+        return {};
+
+    constexpr uintmax_t kilobyte = 1024;
+    constexpr uintmax_t megabyte = kilobyte * 1024;
+    constexpr uintmax_t gigabyte = megabyte * 1024;
+    const auto bytes = *entry.bytes;
+    if (bytes > gigabyte)
+        return std::to_string(bytes / megabyte) + 'M';
+    if (bytes > kilobyte)
+        return std::to_string(bytes / kilobyte) + 'K';
+    return std::to_string(bytes);
+}
+
+bool localTime(std::time_t timestamp, std::tm &time)
+{
+#ifdef _WIN32
+    return localtime_s(&time, &timestamp) == 0;
+#else
+    return localtime_r(&timestamp, &time) != nullptr;
+#endif
+}
+
+std::string displayDate(const Entry &entry, int currentYear)
+{
+    if (!entry.modified)
+        return {};
+    std::tm time{};
+    if (!localTime(*entry.modified, time))
+        return {};
+
+    static constexpr const char *months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    char result[32]{};
+    if (time.tm_year == currentYear)
+        std::snprintf(result, sizeof(result), "%s %2d %02d:%02d",
+                      months[time.tm_mon], time.tm_mday, time.tm_hour, time.tm_min);
+    else
+        std::snprintf(result, sizeof(result), "%s %2d %d",
+                      months[time.tm_mon], time.tm_mday, time.tm_year + 1900);
+    return result;
+}
 class FilePanel : public TListViewer {
 public:
     FilePanel(TRect bounds, TScrollBar *scroll) : TListViewer(bounds, 1, nullptr, scroll)
@@ -83,6 +151,9 @@ public:
     {
         const bool active = (state & (sfSelected | sfActive)) == (sfSelected | sfActive);
         TDrawBuffer line;
+        const FileColumns columns(size.x);
+        std::tm now{};
+        const int currentYear = localTime(std::time(nullptr), now) ? now.tm_year : -1;
         for (int row = 0; row < size.y; ++row) {
             const int item = topItem + row;
             const bool isMarked = item < range && marked.count(entries[item].name);
@@ -92,10 +163,31 @@ public:
             line.moveChar(0, ' ', color, size.x);
             if (item < range) {
                 const auto &entry = entries[item];
-                const auto name = displayText(entry.directory ? "[" + entry.name + "]" : entry.name);
-                line.moveStr(0, (isMarked ? "* " : "  ") + name, color, size.x);
+                const auto name = displayText(entry.directory ? "/" + entry.name : entry.name);
+                line.moveStr(0, (isMarked ? "* " : "  ") + name, color,
+                             std::max(0, columns.sizeStart - 1));
+                if (columns.sizeStart > 0) {
+                    const auto bytes = displaySize(entry);
+                    const int padding = std::max(0, columns.sizeWidth - static_cast<int>(bytes.size()));
+                    line.moveStr(columns.sizeStart + padding, bytes,
+                                 color, columns.sizeWidth);
+                    line.moveStr(columns.dateStart, displayDate(entry, currentYear),
+                                 color, columns.dateWidth);
+                }
             }
+            drawSeparators(line, 0, columns, color.getBackground());
             writeLine(0, row, size.x, 1, line);
+        }
+    }
+
+    void drawColumnTitles(TDrawBuffer &line, int offset)
+    {
+        const FileColumns columns(size.x);
+        drawSeparators(line, offset, columns, panelBlue);
+        line.moveStr(offset + 2, "Name", panelTitle, std::max(0, columns.sizeStart - 3));
+        if (columns.sizeStart > 0) {
+            line.moveStr(offset + columns.sizeStart + columns.sizeWidth - 4, "Size", panelTitle);
+            line.moveStr(offset + columns.dateStart, "Modified", panelTitle, columns.dateWidth);
         }
     }
 
@@ -142,6 +234,15 @@ public:
     }
 
 private:
+    static void drawSeparators(TDrawBuffer &line, int offset, const FileColumns &columns, TColor background)
+    {
+        if (columns.sizeStart <= 0)
+            return;
+        const TColorAttr color(TColorRGB(0x75AFFF), background);
+        line.moveStr(offset + columns.sizeStart - 1, "│", color, 1);
+        line.moveStr(offset + columns.dateStart - 1, "│", color, 1);
+    }
+
     std::vector<Entry> entries;
     std::set<std::string> marked;
 };
@@ -164,26 +265,10 @@ private:
     std::vector<std::string> lines;
 };
 
-class FileViewerWindow : public TWindow {
-public:
-    FileViewerWindow(TRect bounds, const std::string &title) :
-        TWindowInit(initFrame), TWindow(bounds, title.c_str(), wnNoNumber) {}
-
-    void handleEvent(TEvent &event) override
-    {
-        if (event.what == evKeyDown && event.keyDown.keyCode == kbEsc) {
-            clearEvent(event);
-            close();
-            return;
-        }
-        TWindow::handleEvent(event);
-    }
-};
-
 void showFileViewer(const std::string &name, const std::string &text, size_t limit)
 {
     auto bounds = TProgram::deskTop->getExtent();
-    auto window = std::make_unique<FileViewerWindow>(bounds, "View: " + name);
+    auto window = std::make_unique<CyanWindow>(bounds, "View: " + name, true);
     auto bar = std::make_unique<TScrollBar>(
         TRect(window->size.x - 1, 1, window->size.x, window->size.y - 1));
     bar->growMode = gfGrowLoX | gfGrowHiX | gfGrowHiY;
@@ -318,32 +403,14 @@ public:
     void sizeLimits(TPoint &minimum, TPoint &maximum) override
     {
         TWindow::sizeLimits(minimum, maximum);
-        minimum.x = 40;
+        minimum.x = 58;
         minimum.y = 10;
-    }
-
-    void draw() override
-    {
-        TWindow::draw();
-        if (size.x < 6 || size.y < 5)
-            return;
-        TDrawBuffer line;
-        const int half = size.x / 2;
-        line.moveChar(0, ' ', panelTitle, size.x - 2);
-        line.moveStr(0, "Local: " + displayText(localPath.u8string()), panelTitle, half - 2);
-        line.moveStr(half - 1, "Remote: " + displayText(remotePath), panelTitle, size.x - half - 1);
-        writeLine(1, 1, size.x - 2, 1, line);
-        line.moveChar(0, ' ', panelStatus, size.x - 2);
-        const auto hint = transfer.valid() ? "Transferring..." : "Tab Switch   Enter Open folder   Ctrl-F7 Go to folder";
-        line.moveStr(0, hint, panelStatus, size.x - 2);
-        writeLine(1, size.y - 2, size.x - 2, 1, line);
     }
 
     void changeBounds(const TRect &bounds) override
     {
         TWindow::changeBounds(bounds);
         layoutPanels();
-        drawView();
     }
 
     void handleEvent(TEvent &event) override
@@ -408,6 +475,44 @@ public:
     }
 
 private:
+    class PanelChrome : public TView {
+    public:
+        PanelChrome(FileManager &manager, bool header) :
+            TView(TRect(0, 0, 1, 1)), manager(manager), header(header) {}
+
+        void draw() override
+        {
+            if (size.x <= 0)
+                return;
+            TDrawBuffer line;
+            if (header) {
+                const auto &left = *manager.localPanel;
+                const auto &right = *manager.remotePanel;
+                const int rightOffset = left.size.x + 1;
+                line.moveChar(0, ' ', panelTitle, size.x);
+                line.moveStr(0, "Local: " + displayText(manager.localPath.u8string()),
+                             panelTitle, left.size.x);
+                line.moveStr(rightOffset, "Remote: " + displayText(manager.remotePath),
+                             panelTitle, right.size.x);
+                writeLine(0, 0, size.x, 1, line);
+                line.moveChar(0, ' ', panelTitle, size.x);
+                manager.localPanel->drawColumnTitles(line, 0);
+                manager.remotePanel->drawColumnTitles(line, rightOffset);
+                writeLine(0, 1, size.x, 1, line);
+            } else {
+                const auto text = manager.transfer.valid() ? "Transferring..." :
+                    "Tab Switch   Enter Open folder   Ctrl-F7 Go to folder";
+                line.moveChar(0, ' ', panelStatus, size.x);
+                line.moveStr(0, text, panelStatus, size.x);
+                writeLine(0, 0, size.x, 1, line);
+            }
+        }
+
+    private:
+        FileManager &manager;
+        bool header;
+    };
+
     std::shared_ptr<InteractiveConnection> connection;
     ssh_session session() const { return connection->session.get(); }
     Sftp sftp;
@@ -417,6 +522,8 @@ private:
     FilePanel *remotePanel = nullptr;
     TScrollBar *localScroll = nullptr;
     TScrollBar *remoteScroll = nullptr;
+    PanelChrome *heading = nullptr;
+    PanelChrome *status = nullptr;
     std::future<std::string> transfer;
 
     void addPanels()
@@ -429,6 +536,10 @@ private:
         remotePanel = new FilePanel(TRect(2, 2, 3, 3), remoteScroll);
         insert(localPanel);
         insert(remotePanel);
+        heading = new PanelChrome(*this, true);
+        status = new PanelChrome(*this, false);
+        insert(heading);
+        insert(status);
         layoutPanels();
     }
 
@@ -437,11 +548,13 @@ private:
         if (!remotePanel)
             return;
         const int half = size.x / 2;
-        const int bottom = std::max(3, size.y - 2);
-        localPanel->changeBounds(TRect(1, 2, half - 1, bottom));
-        localScroll->changeBounds(TRect(half - 1, 2, half, bottom));
-        remotePanel->changeBounds(TRect(half, 2, size.x - 2, bottom));
-        remoteScroll->changeBounds(TRect(size.x - 2, 2, size.x - 1, bottom));
+        const int bottom = std::max(4, size.y - 2);
+        localPanel->changeBounds(TRect(1, 3, half - 1, bottom));
+        localScroll->changeBounds(TRect(half - 1, 3, half, bottom));
+        remotePanel->changeBounds(TRect(half, 3, size.x - 2, bottom));
+        remoteScroll->changeBounds(TRect(size.x - 2, 3, size.x - 1, bottom));
+        heading->changeBounds(TRect(1, 1, size.x - 1, 3));
+        status->changeBounds(TRect(1, size.y - 2, size.x - 1, size.y - 1));
     }
 
     template<class Action>
@@ -462,8 +575,20 @@ private:
         for (const auto &entry : fs::directory_iterator(path)) {
             std::error_code error;
             const auto type = entry.status(error).type();
-            entries.push_back({entry.path().filename().u8string(),
-                               type == fs::file_type::directory, type == fs::file_type::regular});
+            Entry item{entry.path().filename().u8string(),
+                       type == fs::file_type::directory, type == fs::file_type::regular};
+            if (item.regular) {
+                const auto bytes = entry.file_size(error);
+                if (!error)
+                    item.bytes = bytes;
+            }
+            const auto time = entry.last_write_time(error);
+            if (!error) {
+                const auto wall = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                    time - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+                item.modified = std::chrono::system_clock::to_time_t(wall);
+            }
+            entries.push_back(std::move(item));
         }
         return entries;
     }
@@ -482,9 +607,17 @@ private:
             const std::unique_ptr<sftp_attributes_struct, decltype(&sftp_attributes_free)>
                 attr(raw, sftp_attributes_free);
             const std::string name = attr->name ? attr->name : "";
-            if (!name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos)
-                entries.push_back({name, attr->type == SSH_FILEXFER_TYPE_DIRECTORY,
-                                   attr->type == SSH_FILEXFER_TYPE_REGULAR});
+            if (!name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos) {
+                Entry item{name, attr->type == SSH_FILEXFER_TYPE_DIRECTORY,
+                           attr->type == SSH_FILEXFER_TYPE_REGULAR};
+                if (attr->flags & SSH_FILEXFER_ATTR_SIZE)
+                    item.bytes = attr->size;
+                if (attr->flags & SSH_FILEXFER_ATTR_ACMODTIME)
+                    item.modified = static_cast<std::time_t>(attr->mtime);
+                else if (attr->flags & SSH_FILEXFER_ATTR_MODIFYTIME)
+                    item.modified = static_cast<std::time_t>(attr->mtime64);
+                entries.push_back(std::move(item));
+            }
         }
         if (!sftp_dir_eof(dir.get()))
             sshFailure(session(), "Could not read remote directory");
@@ -495,14 +628,14 @@ private:
     {
         localPath = std::move(path);
         localPanel->display(std::move(entries));
-        drawView();
+        heading->drawView();
     }
 
     void setRemote(std::string path, std::vector<Entry> entries)
     {
         remotePath = std::move(path);
         remotePanel->display(std::move(entries));
-        drawView();
+        heading->drawView();
     }
 
     FilePanel &selectedPanel() const
@@ -616,13 +749,40 @@ private:
         }
     }
 
+    static bool confirmDelete(const std::string &text)
+    {
+        class DeleteDialog : public TDialog {
+        public:
+            explicit DeleteDialog(const std::string &text) :
+                TWindowInit(initFrame), TDialog(TRect(0, 0, 57, 10), "Delete")
+            {
+                options |= ofCentered;
+                insert(new TStaticText(TRect(3, 2, 54, 7), text.c_str()));
+                insert(new TButton(TRect(15, 7, 27, 9), "~Y~es", cmYes, bfNormal));
+                auto *cancel = new TButton(TRect(30, 7, 42, 9), "~N~o", cmNo, bfDefault);
+                insert(cancel);
+                cancel->select();
+            }
+
+            TColorAttr mapColor(uchar index) override
+            {
+                if (index == 11)
+                    return TColorAttr(TColorRGB(0x9C0000), TColorRGB(0xFFFFFF));
+                return TColorAttr(TColorRGB(0xFFFFFF), TColorRGB(0x9C0000));
+            }
+        };
+
+        const Dialog dialog(new DeleteDialog(text));
+        return TProgram::deskTop->execView(dialog.get()) == cmYes;
+    }
+
     void deleteEntries()
     {
         const auto entries = selectedEntries();
         const bool local = localSelected();
         const auto target = describe(entries);
-        if (!confirm(local ? "Move " + target + " to the system Trash?" :
-                            "Permanently delete " + target + "\nfrom the server, including folder contents?"))
+        if (!confirmDelete(local ? "Move " + target + " to the system Trash?" :
+                           "Permanently delete " + target + "\nfrom the server, including folder contents?"))
             return;
 
         try {
@@ -678,9 +838,11 @@ private:
     void moveFiles()
     {
         const auto entries = selectedEntries();
-        const auto requested = askPath("Rename or move " + describe(entries), "~T~o", "Move",
-                                       entries.size() == 1 ? entries.front().name : "");
-        if (requested.empty() || (entries.size() == 1 && requested == entries.front().name))
+        const auto initial = localSelected() ?
+            (entries.size() == 1 ? (localPath / localName(entries.front().name)).u8string() : localPath.u8string()) :
+            (entries.size() == 1 ? joinRemote(remotePath, entries.front().name) : remotePath);
+        const auto requested = askPath("Rename or move " + describe(entries), "~T~o", "Move", initial);
+        if (requested.empty() || (entries.size() == 1 && requested == initial))
             return;
 
         try {
@@ -719,6 +881,10 @@ private:
 
     void viewFile()
     {
+        if (const auto *selected = selectedPanel().selected(); selected && selected->name == "..") {
+            openDirectory();
+            return;
+        }
         const auto entry = focusedFile();
         constexpr size_t limit = 1024 * 1024;
         std::string content;
@@ -785,7 +951,7 @@ private:
             }
             return operation + " completed";
         });
-        drawView();
+        status->drawView();
     }
 
     void finishTransfer()
@@ -799,7 +965,7 @@ private:
             BlockingSsh blocking(*connection);
             setRemote(remotePath, listRemote(remotePath));
         });
-        drawView();
+        status->drawView();
     }
 
     void sendTree(const fs::path &local, const std::string &remote)

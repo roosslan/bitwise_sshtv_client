@@ -3,6 +3,8 @@
 #include <vterm.h>
 #include <algorithm>
 #include <array>
+#include <deque>
+#include <vector>
 #include <stdexcept>
 #include <utility>
 
@@ -74,23 +76,13 @@ public:
         TView(bounds), connection(std::move(connection)), editor(!editPath.empty()),
         terminal(vterm_new(std::max(1, size.y), std::max(1, size.x)), vterm_free)
     {
-        {
-            BlockingSsh blocking(*this->connection);
-            channel.reset(ssh_channel_new(session()));
-            if (!channel || ssh_channel_open_session(channel.get()) != SSH_OK ||
-                ssh_channel_request_pty_size(channel.get(), "xterm-256color", size.x, size.y) != SSH_OK ||
-                (editor ? ssh_channel_request_exec(channel.get(), editCommand(editPath).c_str()) :
-                          ssh_channel_request_shell(channel.get())) != SSH_OK) {
-                channel.reset();
-                sshFailure(session(), editor ? "Could not start remote vi" : "Could not open the SSH shell");
-            }
-        }
+        channel = openChannel(*this->connection, editPath);
         if (!terminal)
             throw std::runtime_error("Could not allocate the terminal emulator.");
 
         options |= ofSelectable | ofFirstClick;
         growMode = gfGrowHiX | gfGrowHiY;
-        eventMask |= evBroadcast;
+        eventMask |= evBroadcast | evMouseWheel;
         vterm_set_utf8(terminal.get(), 1);
         screen = vterm_obtain_screen(terminal.get());
         vterm_screen_enable_altscreen(screen, 1);
@@ -98,6 +90,10 @@ public:
         vterm_color_rgb(&fg, 0, 255, 0);
         vterm_color_rgb(&bg, 0, 0, 0);
         vterm_screen_set_default_colors(screen, &fg, &bg);
+        VTermScreenCallbacks const static callbacks{
+            nullptr, nullptr, nullptr, setTerminalProperty, nullptr, nullptr,
+            pushHistoryLine, popHistoryLine, clearHistory};
+        vterm_screen_set_callbacks(screen, &callbacks, this);
         vterm_screen_reset(screen, 1);
         vterm_output_set_callback(terminal.get(), appendOutput, this);
         if (!editor) {
@@ -113,14 +109,35 @@ public:
         if (!editor) {
             connection->shellOpen = false;
             connection->terminal = nullptr;
+            connection->password.reset();
         }
         channel.reset();
+    }
+
+    void reconnect(std::shared_ptr<InteractiveConnection> next)
+    {
+        auto opened = openChannel(*next, {});
+        auto *window = connection->terminal;
+        connection->terminal = nullptr;
+        connection = std::move(next);
+        channel = std::move(opened);
+        connection->terminal = window;
+        connection->shellOpen = true;
+        ssh_set_blocking(session(), 0);
+        closed = false;
+        needsResize = false;
+        outbound.clear();
+        constexpr std::string_view message = "\r\n[SSH reconnected]\r\n";
+        vterm_input_write(terminal.get(), message.data(), message.size());
+        showCursor();
+        drawView();
     }
 
     void changeBounds(const TRect &bounds) override
     {
         TView::changeBounds(bounds);
         vterm_set_size(terminal.get(), std::max(1, size.y), std::max(1, size.x));
+        scrollOffset = std::min(scrollOffset, static_cast<int>(history.size()));
         needsResize = true;
     }
 
@@ -132,8 +149,7 @@ public:
             row.moveChar(0, ' ', fallback, size.x);
             for (int x = 0; x < size.x; ++x) {
                 VTermScreenCell cell{};
-                if (!vterm_screen_get_cell(screen, {y, x}, &cell) ||
-                    cell.chars[0] == UINT32_MAX)
+                if (!displayCell(y, x, cell) || cell.chars[0] == UINT32_MAX)
                     continue;
                 auto fg = rgb(screen, cell.fg);
                 auto bg = rgb(screen, cell.bg);
@@ -162,6 +178,10 @@ public:
         VTermPos cursor{};
         vterm_state_get_cursorpos(vterm_obtain_state(terminal.get()), &cursor);
         setCursor(cursor.col, cursor.row);
+        if (closed || scrollOffset || !cursorVisible)
+            hideCursor();
+        else
+            showCursor();
     }
 
     void handleEvent(TEvent &event) override
@@ -171,10 +191,25 @@ public:
             pump();
             return;
         }
-        if (event.what != evKeyDown || closed)
+        if (event.what == evMouseWheel && mouseInView(event.mouse.where)) {
+            if (event.mouse.wheel == mwUp || event.mouse.wheel == mwDown) {
+                scrollHistory(event.mouse.wheel == mwUp ? 3 : -3);
+                clearEvent(event);
+            }
+            return;
+        }
+        if (event.what != evKeyDown)
             return;
 
         const auto &key = event.keyDown;
+        if ((key.controlKeyState & kbShift) && (key.keyCode == kbPgUp || key.keyCode == kbPgDn)) {
+            const int page = std::max(1, size.y - 1);
+            scrollHistory(key.keyCode == kbPgUp ? page : -page);
+            clearEvent(event);
+            return;
+        }
+        if (closed)
+            return;
         auto code = terminalKey(key.keyCode);
         static constexpr std::array<ushort, 12> functionKeys{
             kbF1, kbF2, kbF3, kbF4, kbF5, kbF6, kbF7, kbF8, kbF9, kbF10, kbF11, kbF12};
@@ -191,6 +226,8 @@ public:
             outbound.push_back(static_cast<char>(key.charScan.charCode));
         else
             return;
+        if (scrollOffset)
+            scrollHistory(-scrollOffset);
         clearEvent(event);
     }
 
@@ -204,6 +241,94 @@ private:
     std::string outbound;
     bool closed = false;
     bool needsResize = false;
+    std::deque<std::vector<VTermScreenCell>> history;
+    int scrollOffset = 0;
+    bool alternateScreen = false;
+    bool cursorVisible = true;
+
+    void scrollHistory(int lines)
+    {
+        if (alternateScreen)
+            return;
+        const auto offset = std::clamp(scrollOffset + lines, 0, static_cast<int>(history.size()));
+        if (offset != scrollOffset) {
+            scrollOffset = offset;
+            drawView();
+        }
+    }
+
+    bool displayCell(int row, int column, VTermScreenCell &cell)
+    {
+        const int screenRow = row - scrollOffset;
+        if (screenRow >= 0)
+            return vterm_screen_get_cell(screen, {screenRow, column}, &cell);
+        const auto &line = history[static_cast<int>(history.size()) + screenRow];
+        if (static_cast<size_t>(column) >= line.size())
+            return false;
+        cell = line[column];
+        return true;
+    }
+
+    static int setTerminalProperty(VTermProp property, VTermValue *value, void *user)
+    {
+        auto &view = *static_cast<TerminalView *>(user);
+        if (property == VTERM_PROP_ALTSCREEN) {
+            view.alternateScreen = value->boolean;
+            view.scrollOffset = 0;
+        } else if (property == VTERM_PROP_CURSORVISIBLE) {
+            view.cursorVisible = value->boolean;
+        }
+        return 1;
+    }
+
+    static int pushHistoryLine(int columns, const VTermScreenCell *cells, void *user)
+    {
+        constexpr size_t historyLimit = 5000;
+        auto &view = *static_cast<TerminalView *>(user);
+        view.history.emplace_back(cells, cells + columns);
+        if (view.history.size() > historyLimit)
+            view.history.pop_front();
+        if (view.scrollOffset)
+            view.scrollOffset = std::min(view.scrollOffset + 1, static_cast<int>(view.history.size()));
+        return 1;
+    }
+
+    static int popHistoryLine(int columns, VTermScreenCell *cells, void *user)
+    {
+        auto &view = *static_cast<TerminalView *>(user);
+        if (view.history.empty())
+            return 0;
+        const auto &line = view.history.back();
+        const auto copied = std::min(static_cast<size_t>(columns), line.size());
+        std::copy_n(line.begin(), copied, cells);
+        VTermScreenCell blank{};
+        blank.width = 1;
+        vterm_state_get_default_colors(vterm_obtain_state(view.terminal.get()), &blank.fg, &blank.bg);
+        std::fill(cells + copied, cells + columns, blank);
+        view.history.pop_back();
+        return 1;
+    }
+
+    static int clearHistory(void *user)
+    {
+        auto &view = *static_cast<TerminalView *>(user);
+        view.history.clear();
+        view.scrollOffset = 0;
+        return 1;
+    }
+
+    Channel openChannel(InteractiveConnection &target, const std::string &editPath)
+    {
+        BlockingSsh blocking(target);
+        auto ssh = target.session.get();
+        Channel opened(ssh_channel_new(ssh));
+        if (!opened || ssh_channel_open_session(opened.get()) != SSH_OK ||
+            ssh_channel_request_pty_size(opened.get(), "xterm-256color", size.x, size.y) != SSH_OK ||
+            (editor ? ssh_channel_request_exec(opened.get(), editCommand(editPath).c_str()) :
+                      ssh_channel_request_shell(opened.get())) != SSH_OK)
+            sshFailure(ssh, editor ? "Could not start remote vi" : "Could not open the SSH shell");
+        return opened;
+    }
 
     static void appendOutput(const char *text, size_t length, void *self)
     {
@@ -213,6 +338,8 @@ private:
     void finish(const char *reason)
     {
         closed = true;
+        channel.reset();
+        outbound.clear();
         if (!editor)
             connection->shellOpen = false;
         hideCursor();
@@ -262,6 +389,18 @@ private:
     }
 };
 
+class TerminalWindow : public TWindow {
+public:
+    TerminalWindow(TRect bounds, const char *title, TerminalView *terminal) :
+        TWindowInit(initFrame), TWindow(bounds, title, wnNoNumber), terminal(terminal)
+    {
+        helpCtx = terminalContext;
+        insert(terminal);
+    }
+
+    TerminalView *const terminal;
+};
+
 } // namespace
 
 TWindow *createTerminal(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
@@ -270,10 +409,15 @@ TWindow *createTerminal(TRect bounds, std::shared_ptr<InteractiveConnection> con
     auto view = std::make_unique<TerminalView>(
         TRect(1, 1, bounds.b.x - bounds.a.x - 1, bounds.b.y - bounds.a.y - 1),
         connection, editPath);
-    auto window = std::make_unique<TWindow>(bounds, editPath.empty() ? "SSH terminal" : "Remote vi", wnNoNumber);
-    window->helpCtx = terminalContext;
-    window->insert(view.release());
+    auto window = std::make_unique<TerminalWindow>(
+        bounds, editPath.empty() ? "SSH terminal" : "Remote vi", view.get());
+    view.release();
     if (editPath.empty())
         connection->terminal = window.get();
     return window.release();
+}
+
+void reconnectTerminal(TWindow &window, std::shared_ptr<InteractiveConnection> connection)
+{
+    static_cast<TerminalWindow &>(window).terminal->reconnect(std::move(connection));
 }

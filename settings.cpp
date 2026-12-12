@@ -176,6 +176,38 @@ std::string endpoints(const ForwardRule &rule)
         endpoint(rule.listenHost, rule.listenPort) + " -> " + endpoint(rule.targetHost, rule.targetPort);
 }
 
+class DirectionCombo : public TButton {
+public:
+    explicit DirectionCombo(ForwardDirection direction) :
+        TButton(TRect(16, 2, 39, 4), caption(direction), cmValid, bfNormal), selected(direction)
+    {}
+
+    ForwardDirection value() const { return selected; }
+
+    void press() override
+    {
+        constexpr ushort server = 147;
+        constexpr ushort client = 148;
+        auto &choices = *new TMenuItem("Server2client", server, kbNoKey) +
+                        *new TMenuItem("Client2server", client, kbNoKey);
+        const auto choice = popupMenu(makeGlobal(TPoint{0, size.y}), choices);
+        if (choice == server || choice == client) {
+            selected = choice == server ? ForwardDirection::serverToClient : ForwardDirection::clientToServer;
+            delete[] title;
+            title = newStr(caption(selected));
+            drawView();
+        }
+    }
+
+private:
+    ForwardDirection selected;
+
+    static const char *caption(ForwardDirection direction)
+    {
+        return direction == ForwardDirection::serverToClient ? "Server2client ▾" : "Client2server ▾";
+    }
+};
+
 class ForwardingDialog : public TDialog {
 public:
     explicit ForwardingDialog(std::vector<ForwardRule> saved) :
@@ -234,8 +266,9 @@ private:
         const bool add = index == rules.size();
         const auto original = add ? ForwardRule{} : rules[index];
         auto dialog = makeDialog(65, 16, "Port forwarding rule");
-        auto *direction = addField(*dialog, 2, "~D~irection", 3,
-                                   original.direction == ForwardDirection::clientToServer ? "C2S" : "S2C");
+        auto *direction = new DirectionCombo(original.direction);
+        dialog->insert(direction);
+        dialog->insert(new TLabel(TRect(2, 2, 15, 3), "~D~irection", direction));
         auto *listenHost = addField(*dialog, 4, "~L~isten address", 255, original.listenHost);
         auto *listenPort = addField(*dialog, 6, "Listen ~p~ort", 5,
                                    original.listenPort ? std::to_string(original.listenPort) : "");
@@ -246,14 +279,11 @@ private:
         direction->select();
         while (TProgram::deskTop->execView(dialog.get()) == cmOK) {
             try {
-                const std::string side = direction->data;
-                if (side != "C2S" && side != "S2C")
-                    throw std::runtime_error("Enter C2S or S2C as the direction.");
                 auto updated = rules;
                 if (add)
                     updated.emplace_back();
                 updated[index] = {
-                    side == "C2S" ? ForwardDirection::clientToServer : ForwardDirection::serverToClient,
+                    direction->value(),
                     listenHost->data, parsePort(listenPort->data),
                     targetHost->data, parsePort(targetPort->data)
                 };
@@ -277,10 +307,12 @@ void editAlgorithms(AlgorithmGroup group, std::vector<std::string> &selection)
         selection = dialog->selection();
 }
 
-void editForwardings(std::vector<ForwardRule> &rules)
+bool editForwardings(std::vector<ForwardRule> &rules)
 {
     auto *dialog = new ForwardingDialog(rules);
     const Dialog owner(dialog);
-    if (TProgram::deskTop->execView(dialog) == cmOK)
-        rules = std::move(dialog->rules);
+    if (TProgram::deskTop->execView(dialog) != cmOK)
+        return false;
+    rules = std::move(dialog->rules);
+    return true;
 }

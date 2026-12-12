@@ -20,14 +20,43 @@ std::vector<std::string> availableAlgorithms(AlgorithmGroup group);
 
 class TWindow;
 
+enum class FileTransferMode { sftp, scp, fish, count };
+
+struct SshPassword {
+    char value[512]{};
+
+    ~SshPassword()
+    {
+        volatile char *bytes = value;
+        for (size_t i = 0; i < sizeof(value); ++i)
+            bytes[i] = '\0';
+    }
+};
+
+inline const char *fileManagerTitle(FileTransferMode mode)
+{
+    switch (mode) {
+        case FileTransferMode::scp: return "SCP file manager";
+        case FileTransferMode::fish: return "Shell link file manager";
+        default: return "SFTP file manager";
+    }
+}
+
 struct InteractiveConnection {
-    explicit InteractiveConnection(Session session) : session(std::move(session)) {}
+    InteractiveConnection(Session session, Profile profile, std::filesystem::path profilePath) :
+        session(std::move(session)), profile(std::move(profile)), profilePath(std::move(profilePath))
+    {}
 
     Session session;
+    Profile profile;
+    std::filesystem::path profilePath;
     std::mutex io;
+    std::unique_ptr<SshPassword> password;
     bool shellOpen = false;
     TWindow *terminal = nullptr;
-    TWindow *fileManager = nullptr;
+    std::array<TWindow *, static_cast<size_t>(FileTransferMode::count)> fileManagers{};
+
+    TWindow *&manager(FileTransferMode mode) { return fileManagers[static_cast<size_t>(mode)]; }
 };
 
 class BlockingSsh {

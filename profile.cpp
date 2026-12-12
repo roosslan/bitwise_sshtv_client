@@ -111,9 +111,50 @@ Profile loadProfile(const std::filesystem::path &path)
         throw std::runtime_error("The forwardings section must be a TOML array of tables.");
     }
 
+    profile.sftp.local = doc["sftp"]["local_directory"].value_or("");
+    profile.sftp.remote = doc["sftp"]["remote_directory"].value_or("");
     validate(profile);
     return profile;
 }
+
+namespace {
+
+void setSftpDirectories(toml::table &doc, const SftpDirectories &directories)
+{
+    if (!doc.contains("sftp"))
+        doc.insert("sftp", toml::table{});
+    auto *sftp = doc["sftp"].as_table();
+    if (!sftp)
+        throw std::runtime_error("The SFTP section must be a TOML table.");
+    sftp->insert_or_assign("local_directory", directories.local);
+    sftp->insert_or_assign("remote_directory", directories.remote);
+}
+
+void writeProfileDocument(const std::filesystem::path &path, const toml::table &doc)
+{
+    namespace fs = std::filesystem;
+    const auto parent = path.parent_path();
+    auto staging = parent / ".sshtv-profile";
+    for (unsigned index = 1; !fs::create_directory(staging); ++index)
+        staging = parent / (".sshtv-profile-" + std::to_string(index));
+    const auto temporary = staging / "profile.toml";
+    std::error_code ignored;
+    try {
+        std::ofstream output(temporary, std::ios::binary);
+        output << doc << '\n';
+        output.close();
+        if (!output)
+            throw std::runtime_error("Could not write the profile.");
+        fs::rename(temporary, path);
+    } catch (...) {
+        fs::remove(temporary, ignored);
+        fs::remove(staging, ignored);
+        throw;
+    }
+    fs::remove(staging, ignored);
+}
+
+} // namespace
 
 void saveProfile(const std::filesystem::path &path, const Profile &profile)
 {
@@ -141,24 +182,27 @@ void saveProfile(const std::filesystem::path &path, const Profile &profile)
     }
     if (!rules.empty())
         doc.insert("forwardings", std::move(rules));
-    namespace fs = std::filesystem;
-    const auto parent = path.parent_path();
-    auto staging = parent / ".sshtv-profile";
-    for (unsigned index = 1; !fs::create_directory(staging); ++index)
-        staging = parent / (".sshtv-profile-" + std::to_string(index));
-    const auto temporary = staging / "profile.toml";
-    std::error_code ignored;
-    try {
-        std::ofstream output(temporary, std::ios::binary);
-        output << doc << '\n';
-        output.close();
-        if (!output)
-            throw std::runtime_error("Could not write the profile.");
-        fs::rename(temporary, path);
-    } catch (...) {
-        fs::remove(temporary, ignored);
-        fs::remove(staging, ignored);
-        throw;
-    }
-    fs::remove(staging, ignored);
+    if (!profile.sftp.local.empty() || !profile.sftp.remote.empty())
+        setSftpDirectories(doc, profile.sftp);
+    writeProfileDocument(path, doc);
+}
+
+bool sameServer(const Profile &left, const Profile &right)
+{
+    return left.host == right.host && left.user == right.user && left.port == right.port;
+}
+
+void saveSftpDirectories(const std::filesystem::path &path, const Profile &profile)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("Cannot open the profile for an SFTP directory update.");
+    auto doc = toml::parse(input);
+    input.close();
+    if (doc["host"].value_or(std::string{}) != profile.host ||
+        doc["user"].value_or(std::string{}) != profile.user ||
+        doc["port"].value_or<int64_t>(0) != profile.port)
+        throw std::runtime_error("The profile now belongs to a different SSH server.");
+    setSftpDirectories(doc, profile.sftp);
+    writeProfileDocument(path, doc);
 }

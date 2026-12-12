@@ -214,7 +214,7 @@ Dialog makeDialog(int width, int height, const char *title)
 
 namespace {
 
-enum class ConnectionMode { terminal, forwarding };
+enum class ConnectionMode { terminal, forwarding, reconnect };
 
 class ClientApplication : public TApplication {
 public:
@@ -222,6 +222,9 @@ public:
     {
         setTimer(30, 30);
         disableCommand(cmSftp);
+        disableCommand(cmScp);
+        disableCommand(cmFish);
+        disableCommand(cmReconnect);
         logLine("Bitwise SSHTV Client started");
         restoreLastProfile();
     }
@@ -239,13 +242,15 @@ public:
 
         try {
             switch (event.message.command) {
+                case cmReconnect: startReconnect(); break;
                 case cmSsh: startConnection(ConnectionMode::terminal); break;
-                case cmSftp: openSftp(); break;
+                case cmSftp: openFileManager(FileTransferMode::sftp); break;
+                case cmScp: openFileManager(FileTransferMode::scp); break;
+                case cmFish: openFileManager(FileTransferMode::fish); break;
                 case cmLoadProfile: profileFile(false, false); break;
                 case cmSaveProfile: profileFile(true, false); break;
                 case cmSaveProfileAs: profileFile(true, true); break;
-                case cmEditForwardings: editForwardings(profile.tunnels); break;
-                case cmStartForwardings: startConnection(ConnectionMode::forwarding); break;
+                case cmEditForwardings: applyForwardings(); break;
                 case cmKeyExchange: case cmHostKey: case cmEncryption: case cmIntegrity: case cmCompression: {
                     const auto group = event.message.command - cmKeyExchange;
                     editAlgorithms(static_cast<AlgorithmGroup>(group), profile.algorithms[group]);
@@ -268,8 +273,11 @@ public:
 
 private:
     Profile profile;
+    Profile pendingProfile;
+    std::filesystem::path pendingProfilePath;
     std::vector<std::weak_ptr<InteractiveConnection>> connections;
     std::future<Session> pending;
+    std::weak_ptr<InteractiveConnection> reconnectTarget;
     ConnectionMode pendingMode = ConnectionMode::terminal;
     std::vector<ForwardRule> pendingRules;
     std::filesystem::path profilePath;
@@ -281,14 +289,16 @@ private:
         rect.b.y = rect.a.y + 1;
         auto &session = *new TSubMenu("~S~ession", kbAltS)
             + *new TMenuItem("~S~SH terminal", cmSsh, kbNoKey, hcNoContext, "F2")
-            + *new TMenuItem("SF~T~P file manager", cmSftp, kbNoKey, hcNoContext, "F3")
+            + *new TMenuItem("~R~econnect SSH", cmReconnect, kbNoKey, hcNoContext, "Ctrl-F9")
+            + *new TMenuItem("SF~T~P file manager", cmSftp, kbNoKey)
+            + *new TMenuItem("S~C~P file manager", cmScp, kbNoKey)
+            + *new TMenuItem("S~h~ell link file manager", cmFish, kbNoKey)
             + newLine()
             + *new TMenuItem("~L~oad profile", cmLoadProfile, kbNoKey, hcNoContext, "F4")
             + *new TMenuItem("Sa~v~e profile", cmSaveProfile, kbNoKey, hcNoContext, "F6")
             + *new TMenuItem("Save profile ~a~s...", cmSaveProfileAs, kbShiftF6, hcNoContext, "Shift-F6")
             + newLine()
             + *new TMenuItem("Edit port ~f~orwardings", cmEditForwardings, kbNoKey)
-            + *new TMenuItem("Start ~p~ort forwardings", cmStartForwardings, kbNoKey)
             + *new TMenuItem("Show lo~g~", cmLog, kbNoKey, hcNoContext, "F8")
             + newLine()
             + *new TMenuItem("E~x~it", cmQuit, kbAltX, hcNoContext, "Alt-X");
@@ -330,7 +340,8 @@ private:
             + *new TStatusItem(nullptr, kbAltF10, cmMenu)
             + *new TStatusItem(nullptr, kbCtrlF7, cmChangeFolder);
         auto &terminalKeys = *new TStatusDef(terminalContext, terminalContext)
-            + *new TStatusItem("~Ctrl-F3~ SFTP", kbCtrlF3, cmSftp)
+            + *new TStatusItem("~F2~ SFTP", kbF2, cmSftp)
+            + *new TStatusItem("~Ctrl-F9~ Reconnect", kbCtrlF9, cmReconnect)
             + *new TStatusItem("~Ctrl-F8~ Log", kbCtrlF8, cmLog)
             + *new TStatusItem("~Alt-F10~ Menu", kbAltF10, cmMenu)
             + *new TStatusItem("~Alt-F3~ Close", kbAltF3, cmClose)
@@ -361,6 +372,8 @@ private:
             edited.port = number;
             try {
                 validate(edited);
+                if (!sameServer(edited, profile))
+                    edited.sftp = {};
                 profile = std::move(edited);
                 return true;
             } catch (const std::exception &error) {
@@ -496,6 +509,7 @@ private:
             connectionFields.host = profile.host;
             connectionFields.user = profile.user;
             connectionFields.port = profile.port;
+            connectionFields.identity = profile.identity;
             saveProfile(folder / "last-connection.toml", connectionFields);
             auto staging = folder / ".last-profile";
             for (unsigned index = 1; !std::filesystem::create_directory(staging); ++index)
@@ -524,11 +538,40 @@ private:
     void writeProfile(const std::filesystem::path &path)
     {
         saveProfile(path, profile);
+        for (const auto &item : connections) {
+            if (auto connection = item.lock(); connection && sameServer(connection->profile, profile) &&
+                (connection->profilePath.empty() || connection->profilePath == profilePath))
+                connection->profilePath = path;
+        }
         profilePath = path;
         restoreNamedProfile = true;
         rememberLastProfile();
         logLine("Saved profile for " + profile.host);
         messageBox("Profile saved.", mfInformation | mfOKButton);
+    }
+
+    void closeForwardings()
+    {
+        auto *view = deskTop->firstThat([](TView *candidate, void *) -> Boolean {
+            return candidate->helpCtx == forwardingContext;
+        }, nullptr);
+        if (view)
+            static_cast<TWindow *>(view)->close();
+    }
+
+    void applyForwardings()
+    {
+        if (pending.valid() || completing) {
+            showError("A connection is already being established.");
+            return;
+        }
+        if (!editForwardings(profile.tunnels))
+            return;
+        if (profile.tunnels.empty()) {
+            closeForwardings();
+            return;
+        }
+        startConnection(ConnectionMode::forwarding);
     }
 
     void startConnection(ConnectionMode mode)
@@ -537,17 +580,14 @@ private:
             showError("A connection is already being established.");
             return;
         }
-        if (mode == ConnectionMode::forwarding && profile.tunnels.empty()) {
-            showError("Add at least one rule in Session > Edit port forwardings.");
-            return;
-        }
         const char *title = mode == ConnectionMode::forwarding ?
             "Port forwardings connection" : "SSH connection";
         const auto previousHost = profile.host;
         const auto previousUser = profile.user;
         const auto previousPort = profile.port;
         const auto previousIdentity = profile.identity;
-        if (!editProfile(title, "Connect"))
+        if ((mode == ConnectionMode::terminal || profile.host.empty() || profile.user.empty()) &&
+            !editProfile(title, "Connect"))
             return;
         const bool sameEndpoint = profile.host == previousHost && profile.user == previousUser &&
             profile.port == previousPort && profile.identity == previousIdentity;
@@ -557,7 +597,54 @@ private:
         pendingMode = mode;
         pendingRules = mode == ConnectionMode::forwarding ? profile.tunnels : std::vector<ForwardRule>{};
         logLine("Connecting to " + profile.host + ":" + std::to_string(profile.port));
-        pending = std::async(std::launch::async, connectTo, profile);
+        pendingProfile = profile;
+        pendingProfilePath = restoreNamedProfile ? profilePath : std::filesystem::path{};
+        pending = std::async(std::launch::async, connectTo, pendingProfile);
+    }
+
+    std::shared_ptr<InteractiveConnection> disconnectedTerminal()
+    {
+        for (const auto &item : connections) {
+            if (auto connection = item.lock(); connection && connection->terminal &&
+                deskTop->current == connection->terminal && !connection->shellOpen)
+                return connection;
+        }
+        return {};
+    }
+
+    void startReconnect()
+    {
+        if (pending.valid() || completing)
+            return;
+        if (auto target = disconnectedTerminal()) {
+            pending = std::async(std::launch::async, connectTo, target->profile);
+            pendingMode = ConnectionMode::reconnect;
+            reconnectTarget = target;
+            logLine("Reconnecting to " + target->profile.host + ":" + std::to_string(target->profile.port));
+        }
+    }
+
+    void finishReconnect(Session session)
+    {
+        auto previous = reconnectTarget.lock();
+        reconnectTarget.reset();
+        if (!previous || !previous->terminal)
+            return;
+        if (!verifyHost(session.get()))
+            return;
+        if (!authenticateWithoutPrompt(session.get())) {
+            if (!previous->password ||
+                ssh_userauth_password(session.get(), nullptr, previous->password->value) != SSH_AUTH_SUCCESS)
+                throw std::runtime_error("SSH reconnect authentication failed. Open a new SSH session to sign in again.");
+        }
+
+        // Old file-manager and editor windows retain their original SSH session.
+        auto next = std::make_shared<InteractiveConnection>(
+            std::move(session), previous->profile, previous->profilePath);
+        connections.emplace_back(next);
+        reconnectTerminal(*previous->terminal, next);
+        next->password = std::move(previous->password);
+        logLine("SSH terminal reconnected");
     }
 
     void finishConnection()
@@ -569,19 +656,27 @@ private:
         completing = true;
         try {
             auto session = pending.get();
-            if (verifyHost(session.get()) && authenticate(session.get())) {
+            std::unique_ptr<SshPassword> password;
+            if (pendingMode == ConnectionMode::reconnect) {
+                finishReconnect(std::move(session));
+            } else if (verifyHost(session.get()) && authenticate(session.get(),
+                       pendingMode == ConnectionMode::terminal ? &password : nullptr)) {
                 auto bounds = deskTop->getExtent();
                 TWindow *window = nullptr;
                 const char *message = nullptr;
                 switch (pendingMode) {
                     case ConnectionMode::terminal: {
-                        auto connection = std::make_shared<InteractiveConnection>(std::move(session));
+                        auto connection = std::make_shared<InteractiveConnection>(
+                            std::move(session), std::move(pendingProfile), std::move(pendingProfilePath));
+                        connection->password = std::move(password);
                         connections.emplace_back(connection);
                         window = createTerminal(bounds, std::move(connection));
                         message = "SSH terminal opened";
                         break;
                     }
+                    case ConnectionMode::reconnect: break;
                     case ConnectionMode::forwarding:
+                        closeForwardings();
                         window = createForwardingWindow(bounds, std::move(session), std::move(pendingRules));
                         message = "Port forwarding session opened";
                         break;
@@ -596,6 +691,7 @@ private:
         } catch (const std::exception &error) {
             showError(error.what());
         }
+        reconnectTarget.reset();
         completing = false;
     }
 
@@ -606,7 +702,9 @@ private:
         std::shared_ptr<InteractiveConnection> mostRecent;
         for (auto item = connections.rbegin(); item != connections.rend(); ++item) {
             if (auto connection = item->lock(); connection && connection->shellOpen) {
-                if (deskTop->current == connection->terminal || deskTop->current == connection->fileManager)
+                if (deskTop->current == connection->terminal ||
+                    (deskTop->current && std::find(connection->fileManagers.begin(), connection->fileManagers.end(),
+                                                  deskTop->current) != connection->fileManagers.end()))
                     return connection;
                 if (!mostRecent)
                     mostRecent = std::move(connection);
@@ -617,24 +715,48 @@ private:
 
     void updateSftpCommand()
     {
-        if (activeConnection())
-            enableCommand(cmSftp);
+        if (!pending.valid() && !completing && disconnectedTerminal())
+            enableCommand(cmReconnect);
         else
+            disableCommand(cmReconnect);
+        if (activeConnection()) {
+            enableCommand(cmSftp);
+            enableCommand(cmScp);
+            enableCommand(cmFish);
+        } else {
             disableCommand(cmSftp);
+            disableCommand(cmScp);
+            disableCommand(cmFish);
+        }
     }
 
-    void openSftp()
+    void openFileManager(FileTransferMode mode)
     {
         auto connection = activeConnection();
         if (!connection)
             return;
-        if (connection->fileManager) {
-            connection->fileManager->select();
+        if (auto *manager = connection->manager(mode)) {
+            manager->select();
             return;
         }
-        if (auto *window = validView(createFileManager(deskTop->getExtent(), connection))) {
+        const auto rememberDirectories = [this](InteractiveConnection &source,
+                                               const SftpDirectories &directories) {
+            source.profile.sftp = directories;
+            const auto currentPath = restoreNamedProfile ? profilePath : std::filesystem::path{};
+            if (sameServer(source.profile, profile) && source.profilePath == currentPath)
+                profile.sftp = directories;
+            if (!source.profilePath.empty()) {
+                try {
+                    saveSftpDirectories(source.profilePath, source.profile);
+                } catch (const std::exception &error) {
+                    logLine(std::string("Could not save SFTP directories: ") + error.what());
+                }
+            }
+        };
+        if (auto *window = validView(createFileManager(deskTop->getExtent(), connection, mode,
+                                                       rememberDirectories))) {
             deskTop->insert(window);
-            logLine("SFTP file manager opened on the existing SSH session");
+            logLine(std::string(fileManagerTitle(mode)) + " opened on the existing SSH session");
         }
     }
 
@@ -659,7 +781,7 @@ private:
         }
     }
 
-    bool authenticate(ssh_session session)
+    bool authenticateWithoutPrompt(ssh_session session)
     {
         const int unauthenticated = ssh_userauth_none(session, nullptr);
         if (unauthenticated == SSH_AUTH_SUCCESS)
@@ -673,6 +795,13 @@ private:
                 return true;
         }
 
+        return false;
+    }
+
+    bool authenticate(ssh_session session, std::unique_ptr<SshPassword> *savedPassword)
+    {
+        if (authenticateWithoutPrompt(session))
+            return true;
         const int remaining = ssh_userauth_list(session, nullptr);
         if (!(remaining & SSH_AUTH_METHOD_PASSWORD))
             throw std::runtime_error("SSH authentication requires an available private key or password.");
@@ -683,6 +812,11 @@ private:
         password->select();
         while (deskTop->execView(dialog.get()) == cmOK) {
             const int result = ssh_userauth_password(session, nullptr, password->data);
+            if (result == SSH_AUTH_SUCCESS && savedPassword) {
+                *savedPassword = std::make_unique<SshPassword>();
+                std::copy_n(password->data, std::char_traits<char>::length(password->data) + 1,
+                            (*savedPassword)->value);
+            }
             std::fill_n(password->data, password->maxLen + 1, '\0');
             char blank[512]{};
             password->setData(blank);
@@ -699,7 +833,7 @@ private:
     {
         auto bounds = deskTop->getExtent();
         bounds.grow(-2, -1);
-        auto *window = new CyanWindow(bounds, "Current log");
+        auto *window = new BlueWindow(bounds, "Current log");
         const auto size = window->size;
         auto *bar = new TScrollBar(TRect(size.x - 1, 1, size.x, size.y - 1));
         bar->growMode = gfGrowLoX | gfGrowHiX | gfGrowHiY;
@@ -765,6 +899,10 @@ bool confirm(const std::string &text)
 
 int main()
 {
+#ifdef _WIN32
+    if (std::getenv("WT_SESSION") && !std::getenv("COLORTERM"))
+        _putenv_s("COLORTERM", "truecolor");
+#endif
     if (ssh_init() != SSH_OK)
         return 1;
     {

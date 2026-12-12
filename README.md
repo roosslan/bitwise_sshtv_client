@@ -4,13 +4,13 @@ A C++17 terminal-based SSH and SFTP client for Windows 10/11 x64 and Linux. The 
 
 ## Using the client
 
-- **F2** opens an SSH terminal. After signing in, **Ctrl+F3** or **Session → SFTP file manager** opens SFTP on the same connection.
-- **F4** loads a TOML profile. **F6** saves the current profile. **Shift+F6** opens **Save profile as...**, where **Browse...** opens the standard Turbo Vision file dialog. In its file list, **Backspace** opens the parent directory. Saving uses the current host, port, user, and key path. At startup, the client restores the last named profile or the Host, User, and Port of the last connection entered without a saved profile.
+- **F2** opens an SSH terminal. After signing in, press **F2** in the SSH terminal or choose **Session → SFTP file manager** to open SFTP on the same connection.
+- **F4** loads a TOML profile. **F6** saves the current profile. **Shift+F6** opens **Save profile as...**, where **Browse...** opens the standard Turbo Vision file dialog. In its file list, **Backspace** opens the parent directory. Saving uses the current host, port, user, and key path. At startup, the client restores the last named profile or the Host, User, Port, and private key path of the last connection entered without a saved profile.
 - **F8** opens the log. In the SSH terminal, use **Ctrl+F8**. **Esc** closes the log and file preview.
 - **Options → Colors** opens the standard Turbo Vision palette editor. The terminal starts with RGB(0, 255, 0) text on black and honors colors set by remote applications.
 - **Help → About** shows the version.
 
-In SFTP, local files are on the left and remote files are on the right. Both panels show names, sizes, and modification dates. **Tab** switches panels, **Enter** opens a directory, **Ctrl+F7** opens a path, and **Insert** marks an item.
+In SFTP, local files are on the left and remote files are on the right. Both panels show names, sizes, and modification dates. SFTP remembers the last directory in each panel under `[sftp]` in the TOML profile. **Tab** switches panels, **Enter** opens a directory, **Ctrl+F7** opens a path, and **Insert** marks an item.
 
 | Key | SFTP command |
 | --- | --- |
@@ -24,13 +24,22 @@ In SFTP, local files are on the left and remote files are on the right. Both pan
 
 Copy, move, and delete use marked items or the focused row. Local deletion uses the system Trash. Remote deletion asks for confirmation before removing items on the server. Copies run in the background and report filename conflicts. Local editing uses vi on PATH, with vim.exe as a fallback on Windows. Remote editing uses vi on the server.
 
+## SCP compatibility mode
+
+Choose **Session → SCP file manager** after signing in to use the same two panels over the existing SSH connection. The SCP window lists the remote directory with `ls`, retrieves metadata with `stat`, and copies with the legacy SCP protocol. This mode requires a POSIX-style remote shell, GNU file utilities, and a remote `scp` executable. SFTP remains the default.
+
+
+## Shell Link (FISH)
+
+Choose **Session → Shell link file manager** after signing in. The shared file manager uses FISH commands and shell utilities over SSH exec channels on the existing connection. It supports browsing, viewing, copying in both directions, renaming, creating directories, and deletion. The host needs a POSIX-style shell and GNU file utilities. An SFTP subsystem or remote SCP executable is unnecessary.
+
 ## Profiles, algorithms, and port forwarding
 
 On the first connection, the client displays the server key's SHA-256 fingerprint. Confirmed keys are stored in the libssh known_hosts file. Passwords are entered interactively. The optional identity field stores the path to a private key.
 
 **Options** contains **Key exchange**, **Host key**, **Encryption**, **Data integrity**, and **Compression**. **Space** toggles an algorithm, **Up** and **Down** set preference order, and **Reset** restores libssh defaults. Saving a profile writes all explicitly selected groups to the TOML `[algorithms]` table in preference order. An empty selection uses the defaults for that group. Available algorithms depend on the libssh build.
 
-Use **Session → Edit port forwardings** to add C2S and S2C rules, then save the profile. **Session → Start port forwardings** opens a separate SSH session and shows the listener status. Close its window to stop the listeners. S2C requires permission for remote forwarding on the server. New listeners default to 127.0.0.1.
+Use **Session → Edit port forwardings** to add rules. Choose **Server2client** or **Client2server** in the Direction dropdown. **OK** in the main Port forwardings dialog applies the rules and starts the listeners over a separate SSH session. Confirm an empty rule list or close the listener window to stop forwarding. Save the profile to keep the rules in TOML. S2C requires permission for remote forwarding on the server. New listeners default to 127.0.0.1.
 
 ```toml
 host = 'server.example.net'
@@ -105,6 +114,6 @@ cmake --build build --parallel
 
 GitHub Actions and GitLab CI run `ci/build-windows.ps1` on push. The script builds a Windows x64 client and creates a single-file installer using [cabxp64_installer](https://github.com/roosslan/cabxp64_installer) v1.0.0 and `installer/bitwise_sshtv.xsp`. Both platforms publish a job artifact. GitHub also publishes the installer under Releases on branch pushes. Builds from `trunk` are releases and builds from other branches are prereleases.
 
-The minor version is the base minor in `CMakeLists.txt` plus the platform's run number, and the patch is zero. With a base of 0.2.0, the first two runs produce 0.3.0 and 0.4.0. A rerun keeps the same version. GitHub and GitLab have independent counters.
+The minor version is the base minor in `CMakeLists.txt` plus the platform's run number, and the patch is zero. With a base of 2.1.0, runs numbered 1 and 2 produce 2.2.0 and 2.3.0. A rerun keeps the same version. GitHub and GitLab have independent counters.
 
 GitHub uses `windows-2022` and GitLab.com uses `saas-windows-medium-amd64`. For a self-hosted GitLab Windows runner, update the tag in `.gitlab-ci.yml`. The runner needs Git, PowerShell 7, CMake, and Visual Studio 2022 with the C++ workload and Windows SDK.

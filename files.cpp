@@ -15,11 +15,13 @@ extern char **environ;
 #endif
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cerrno>
 #include <set>
 #include <cstdio>
 #include <ctime>
 #include <optional>
+#include <string_view>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -51,6 +53,164 @@ struct RemoteFileDeleter {
 };
 using RemoteFile = std::unique_ptr<sftp_file_struct, RemoteFileDeleter>;
 
+struct ExecChannelDeleter {
+    void operator()(ssh_channel channel) const { ssh_channel_free(channel); }
+};
+using ExecChannel = std::unique_ptr<ssh_channel_struct, ExecChannelDeleter>;
+
+std::string shellArgument(std::string_view value)
+{
+    std::string quoted = "'";
+    for (const char ch : value) {
+        if (ch == '\0')
+            throw std::runtime_error("A remote path contains a null byte.");
+        if (ch == '\'')
+            quoted += "'\\''";
+        else
+            quoted += ch;
+    }
+    quoted += '\'';
+    return quoted;
+}
+
+ExecChannel startExec(ssh_session session, const std::string &command)
+{
+    ExecChannel channel(ssh_channel_new(session));
+    const auto request = "exec 2>/dev/null; " + command;
+    if (!channel || ssh_channel_open_session(channel.get()) != SSH_OK ||
+        ssh_channel_request_exec(channel.get(), request.c_str()) != SSH_OK)
+        sshFailure(session, "Could not run a remote file command");
+    return channel;
+}
+
+void finishExec(ssh_channel channel, const char *description)
+{
+    if (ssh_channel_get_exit_status(channel) != 0)
+        throw std::runtime_error(std::string(description) + " failed on the remote server.");
+}
+
+std::string remoteCommand(ssh_session session, const std::string &command, const char *description,
+                          size_t maximum = 16 * 1024 * 1024)
+{
+    auto channel = startExec(session, command);
+    ssh_channel_send_eof(channel.get());
+    std::string result;
+    char buffer[8192];
+    while (true) {
+        const int count = ssh_channel_read_timeout(channel.get(), buffer, sizeof(buffer), 0, 8000);
+        if (count < 0 || (count == 0 && !ssh_channel_is_eof(channel.get())))
+            sshFailure(session, description);
+        if (!count)
+            break;
+        if (result.size() + count > maximum)
+            throw std::runtime_error(std::string(description) + " returned too much data.");
+        result.append(buffer, count);
+    }
+    finishExec(channel.get(), description);
+    return result;
+}
+
+void writeChannel(ssh_channel channel, const char *data, size_t count)
+{
+    while (count != 0) {
+        const int sent = ssh_channel_write(channel, data, static_cast<uint32_t>(count));
+        if (sent <= 0)
+            throw std::runtime_error("The remote file command stopped accepting data.");
+        count -= sent;
+        data += sent;
+    }
+}
+
+char readChannelByte(ssh_channel channel)
+{
+    char byte = 0;
+    if (ssh_channel_read_timeout(channel, &byte, 1, 0, 8000) != 1)
+        throw std::runtime_error("The remote file command stopped responding.");
+    return byte;
+}
+
+std::string readChannelLine(ssh_channel channel)
+{
+    std::string line;
+    for (size_t i = 0; i < 8192; ++i) {
+        const char byte = readChannelByte(channel);
+        if (byte == '\n')
+            return line;
+        line += byte;
+    }
+    throw std::runtime_error("The remote file command sent a line that is too long.");
+}
+
+// Each Shell Link request has its own channel. Shell Link directives are comments
+// to the remote shell, whose fallback commands return the numbered FISH replies.
+std::string fishCommand(std::string_view verb, const std::string &body)
+{
+    return "#" + std::string(verb) + "\n" + body +
+        "\nstatus=$?; if test \"$status\" -eq 0; then printf '### 200\\n'; "
+        "else printf '### 500\\n'; fi; exit \"$status\"";
+}
+
+void fishReply(ssh_channel channel, std::string_view expected)
+{
+    const auto reply = readChannelLine(channel);
+    if (reply != expected)
+        throw std::runtime_error("Shell Link returned an unexpected reply: " + displayText(reply));
+}
+
+void finishFishTransfer(ssh_channel channel, const char *description)
+{
+    fishReply(channel, "### 200");
+    char extra = 0;
+    if (ssh_channel_read_timeout(channel, &extra, 1, 0, 8000) != 0 ||
+        !ssh_channel_is_eof(channel))
+        throw std::runtime_error(std::string(description) + " did not end after its completion reply.");
+    finishExec(channel, description);
+}
+
+uint64_t fishReceiveHeader(ssh_channel channel)
+{
+    const auto header = readChannelLine(channel);
+    uint64_t size = 0;
+    const auto *end = header.data() + header.size();
+    const auto parsed = std::from_chars(header.data(), end, size);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::runtime_error("Shell Link did not return a valid file size.");
+    fishReply(channel, "### 100");
+    return size;
+}
+
+void scpAck(ssh_channel channel)
+{
+    const auto status = readChannelByte(channel);
+    if (status == '\0')
+        return;
+    if (status == '\1' || status == '\2')
+        throw std::runtime_error("Remote SCP: " + displayText(readChannelLine(channel)));
+    throw std::runtime_error("The remote SCP command returned an invalid response.");
+}
+
+uint64_t scpReceiveHeader(ssh_channel channel, const std::string &remote)
+{
+    writeChannel(channel, "", 1);
+    const char command = readChannelByte(channel);
+    if (command == '\1' || command == '\2')
+        throw std::runtime_error("Remote SCP: " + displayText(readChannelLine(channel)));
+    if (command != 'C')
+        throw std::runtime_error("The SCP server did not send a regular file.");
+    const auto header = readChannelLine(channel);
+    const auto nameStart = header.find(' ', 5);
+    if (header.size() < 7 || header[4] != ' ' || nameStart == header.npos ||
+        header.substr(nameStart + 1) != remote.substr(remote.find_last_of('/') + 1))
+        throw std::runtime_error("The SCP server sent an unexpected filename or header.");
+    uint64_t size = 0;
+    const auto *end = header.data() + nameStart;
+    const auto parsed = std::from_chars(header.data() + 5, end, size);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::runtime_error("The SCP server sent an invalid file size.");
+    writeChannel(channel, "", 1);
+    return size;
+}
+
 std::string joinRemote(const std::string &dir, const std::string &name)
 {
     return dir == "/" ? dir + name : dir + "/" + name;
@@ -69,11 +229,10 @@ void sortEntries(std::vector<Entry> &entries)
 
 constexpr TColorRGB panelBlue(0x0037DA);
 constexpr TColorRGB selectionBlue(0x3A96DD);
+constexpr TColorRGB selectionText(0x000000);
 constexpr TColorRGB panelWhite(0xF2F2F2);
 constexpr TColorRGB panelYellow(0xFFFF00);
-constexpr TColorRGB statusGray(0xCCCCCC);
 constexpr TColorAttr panelTitle(panelWhite, panelBlue);
-constexpr TColorAttr panelStatus(TColorRGB(0x000000), statusGray);
 
 struct FileColumns {
     explicit FileColumns(int width) :
@@ -158,14 +317,15 @@ public:
             const int item = topItem + row;
             const bool isMarked = item < range && marked.count(entries[item].name);
             const bool isCurrent = item < range && focused == item && active;
-            const TColorAttr color(isMarked ? panelYellow : panelWhite,
-                                   isCurrent ? selectionBlue : panelBlue);
+            const auto background = isCurrent ? selectionBlue : panelBlue;
+            const TColorAttr color(isCurrent ? selectionText : panelWhite, background);
             line.moveChar(0, ' ', color, size.x);
             if (item < range) {
                 const auto &entry = entries[item];
                 const auto name = displayText(entry.directory ? "/" + entry.name : entry.name);
-                line.moveStr(0, (isMarked ? "* " : "  ") + name, color,
-                             std::max(0, columns.sizeStart - 1));
+                const TColorAttr nameColor(isCurrent ? selectionText : isMarked ? panelYellow : panelWhite,
+                                           background);
+                line.moveStr(1, name, nameColor, std::max(0, columns.sizeStart - 2));
                 if (columns.sizeStart > 0) {
                     const auto bytes = displaySize(entry);
                     const int padding = std::max(0, columns.sizeWidth - static_cast<int>(bytes.size()));
@@ -184,7 +344,7 @@ public:
     {
         const FileColumns columns(size.x);
         drawSeparators(line, offset, columns, panelBlue);
-        line.moveStr(offset + 2, "Name", panelTitle, std::max(0, columns.sizeStart - 3));
+        line.moveStr(offset + 1, "Name", panelTitle, std::max(0, columns.sizeStart - 2));
         if (columns.sizeStart > 0) {
             line.moveStr(offset + columns.sizeStart + columns.sizeWidth - 4, "Size", panelTitle);
             line.moveStr(offset + columns.dateStart, "Modified", panelTitle, columns.dateWidth);
@@ -268,7 +428,7 @@ private:
 void showFileViewer(const std::string &name, const std::string &text, size_t limit)
 {
     auto bounds = TProgram::deskTop->getExtent();
-    auto window = std::make_unique<CyanWindow>(bounds, "View: " + name, true);
+    auto window = std::make_unique<BlueWindow>(bounds, "View: " + name);
     auto bar = std::make_unique<TScrollBar>(
         TRect(window->size.x - 1, 1, window->size.x, window->size.y - 1));
     bar->growMode = gfGrowLoX | gfGrowHiX | gfGrowHiY;
@@ -360,22 +520,53 @@ void moveLocalItem(const fs::path &from, const fs::path &to)
 
 class FileManager : public TWindow {
 public:
-    FileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection) :
-        TWindowInit(initFrame), TWindow(bounds, "SFTP file manager", wnNoNumber),
-        connection(std::move(connection))
+    FileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
+                FileTransferMode mode, SftpDirectoryChanged onDirectoriesChanged) :
+        TWindowInit(initFrame),
+        TWindow(bounds, fileManagerTitle(mode), wnNoNumber),
+        connection(std::move(connection)), mode(mode), onDirectoriesChanged(std::move(onDirectoriesChanged))
     {
-        const auto leftPath = fs::current_path();
-        auto left = listLocal(leftPath);
+        const auto &saved = this->connection->profile.sftp;
+        auto leftPath = fs::current_path();
+        std::vector<Entry> left;
+        bool restoredLocal = false;
+        if (!saved.local.empty()) {
+            try {
+                const auto directory = fs::u8path(saved.local);
+                if (directory.is_absolute()) {
+                    left = listLocal(directory);
+                    leftPath = directory;
+                    restoredLocal = true;
+                }
+            } catch (const std::exception &) {
+                logLine("Saved local SFTP directory is unavailable.");
+            }
+        }
+        if (!restoredLocal)
+            left = listLocal(leftPath);
         std::string rightPath;
         std::vector<Entry> right;
         {
             BlockingSsh blocking(*this->connection);
-            sftp.reset(sftp_new(session()));
             try {
-                if (!sftp || sftp_init(sftp.get()) != SSH_OK)
-                    sshFailure(session(), "Could not initialize SFTP");
-                rightPath = canonicalRemote(".");
-                right = listRemote(rightPath);
+                if (!usesShell()) {
+                    sftp.reset(sftp_new(session()));
+                    if (!sftp || sftp_init(sftp.get()) != SSH_OK)
+                        sshFailure(session(), "Could not initialize SFTP");
+                }
+                if (!saved.remote.empty() && saved.remote.front() == '/') {
+                    try {
+                        const auto directory = canonicalRemote(saved.remote);
+                        right = listRemote(directory);
+                        rightPath = directory;
+                    } catch (const std::exception &) {
+                        logLine("Saved remote SFTP directory is unavailable.");
+                    }
+                }
+                if (rightPath.empty()) {
+                    rightPath = canonicalRemote(".");
+                    right = listRemote(rightPath);
+                }
             } catch (...) {
                 sftp.reset();
                 throw;
@@ -388,14 +579,15 @@ public:
         setLocal(leftPath, std::move(left));
         setRemote(std::move(rightPath), std::move(right));
         localPanel->select();
-        this->connection->fileManager = this;
+        this->connection->manager(mode) = this;
+        rememberDirectories();
     }
 
     ~FileManager() override
     {
         if (transfer.valid())
             transfer.wait();
-        connection->fileManager = nullptr;
+        connection->manager(mode) = nullptr;
         BlockingSsh blocking(*connection);
         sftp.reset();
     }
@@ -475,45 +667,39 @@ public:
     }
 
 private:
-    class PanelChrome : public TView {
+    class PanelHeading : public TView {
     public:
-        PanelChrome(FileManager &manager, bool header) :
-            TView(TRect(0, 0, 1, 1)), manager(manager), header(header) {}
+        explicit PanelHeading(FileManager &manager) :
+            TView(TRect(0, 0, 1, 1)), manager(manager) {}
 
         void draw() override
         {
             if (size.x <= 0)
                 return;
             TDrawBuffer line;
-            if (header) {
-                const auto &left = *manager.localPanel;
-                const auto &right = *manager.remotePanel;
-                const int rightOffset = left.size.x + 1;
-                line.moveChar(0, ' ', panelTitle, size.x);
-                line.moveStr(0, "Local: " + displayText(manager.localPath.u8string()),
-                             panelTitle, left.size.x);
-                line.moveStr(rightOffset, "Remote: " + displayText(manager.remotePath),
-                             panelTitle, right.size.x);
-                writeLine(0, 0, size.x, 1, line);
-                line.moveChar(0, ' ', panelTitle, size.x);
-                manager.localPanel->drawColumnTitles(line, 0);
-                manager.remotePanel->drawColumnTitles(line, rightOffset);
-                writeLine(0, 1, size.x, 1, line);
-            } else {
-                const auto text = manager.transfer.valid() ? "Transferring..." :
-                    "Tab Switch   Enter Open folder   Ctrl-F7 Go to folder";
-                line.moveChar(0, ' ', panelStatus, size.x);
-                line.moveStr(0, text, panelStatus, size.x);
-                writeLine(0, 0, size.x, 1, line);
-            }
+            const auto &left = *manager.localPanel;
+            const auto &right = *manager.remotePanel;
+            const int rightOffset = left.size.x + 1;
+            line.moveChar(0, ' ', panelTitle, size.x);
+            line.moveStr(0, "Local: " + displayText(manager.localPath.u8string()),
+                         panelTitle, left.size.x);
+            line.moveStr(rightOffset, "Remote: " + displayText(manager.remotePath),
+                         panelTitle, right.size.x);
+            writeLine(0, 0, size.x, 1, line);
+            line.moveChar(0, ' ', panelTitle, size.x);
+            manager.localPanel->drawColumnTitles(line, 0);
+            manager.remotePanel->drawColumnTitles(line, rightOffset);
+            writeLine(0, 1, size.x, 1, line);
         }
 
     private:
         FileManager &manager;
-        bool header;
     };
 
     std::shared_ptr<InteractiveConnection> connection;
+    FileTransferMode mode;
+    bool usesShell() const { return mode != FileTransferMode::sftp; }
+    SftpDirectoryChanged onDirectoriesChanged;
     ssh_session session() const { return connection->session.get(); }
     Sftp sftp;
     fs::path localPath;
@@ -522,8 +708,7 @@ private:
     FilePanel *remotePanel = nullptr;
     TScrollBar *localScroll = nullptr;
     TScrollBar *remoteScroll = nullptr;
-    PanelChrome *heading = nullptr;
-    PanelChrome *status = nullptr;
+    PanelHeading *heading = nullptr;
     std::future<std::string> transfer;
 
     void addPanels()
@@ -536,10 +721,8 @@ private:
         remotePanel = new FilePanel(TRect(2, 2, 3, 3), remoteScroll);
         insert(localPanel);
         insert(remotePanel);
-        heading = new PanelChrome(*this, true);
-        status = new PanelChrome(*this, false);
+        heading = new PanelHeading(*this);
         insert(heading);
-        insert(status);
         layoutPanels();
     }
 
@@ -548,13 +731,12 @@ private:
         if (!remotePanel)
             return;
         const int half = size.x / 2;
-        const int bottom = std::max(4, size.y - 2);
+        const int bottom = std::max(4, size.y - 1);
         localPanel->changeBounds(TRect(1, 3, half - 1, bottom));
         localScroll->changeBounds(TRect(half - 1, 3, half, bottom));
         remotePanel->changeBounds(TRect(half, 3, size.x - 2, bottom));
         remoteScroll->changeBounds(TRect(size.x - 2, 3, size.x - 1, bottom));
         heading->changeBounds(TRect(1, 1, size.x - 1, 3));
-        status->changeBounds(TRect(1, size.y - 2, size.x - 1, size.y - 1));
     }
 
     template<class Action>
@@ -593,8 +775,75 @@ private:
         return entries;
     }
 
+    std::string shellFileCommand(std::string_view verb, const std::string &body,
+                                 const char *description, size_t maximum = 16 * 1024 * 1024) const
+    {
+        if (mode == FileTransferMode::scp)
+            return remoteCommand(session(), body, description, maximum);
+        constexpr std::string_view complete = "### 200\n";
+        auto result = remoteCommand(session(), fishCommand(verb, body), description,
+                                    maximum + complete.size());
+        if (result.size() < complete.size() ||
+            result.compare(result.size() - complete.size(), complete.size(), complete) != 0)
+            throw std::runtime_error("Shell Link did not acknowledge the remote file command.");
+        result.resize(result.size() - complete.size());
+        return result;
+    }
+
+    std::vector<Entry> listShellDirectory(const std::string &path) const
+    {
+        const auto command = "LC_ALL=C; export LC_ALL; cd -P " + shellArgument(path) +
+            " && test -r . && test -x . && { "
+            "if ls --zero -1A --quoting-style=literal --color=never -- >/dev/null 2>&1; then "
+            "ls --zero -1A --quoting-style=literal --color=never --; "
+            "else for item in ./* ./.[!.]* ./..?*; do "
+            "if { test -e \"$item\" || test -L \"$item\"; } && ls -d -- \"$item\" >/dev/null; then "
+            "printf '%s\\0' \"${item#./}\"; fi; done; fi; "
+            "} | xargs -0 -r stat --printf='%f\\0%s\\0%Y\\0%n\\0' --";
+        const auto data = shellFileCommand("LIST", command, "SSH directory listing");
+        size_t position = 0;
+        const auto field = [&] {
+            const auto end = data.find('\0', position);
+            if (end == data.npos)
+                throw std::runtime_error("The server returned a partial directory entry.");
+            const std::string_view result(data.data() + position, end - position);
+            position = end + 1;
+            return result;
+        };
+        const auto number = [](std::string_view text, auto &value, int base = 10) {
+            const auto *end = text.data() + text.size();
+            const auto result = std::from_chars(text.data(), end, value, base);
+            return result.ec == std::errc{} && result.ptr == end;
+        };
+        std::vector<Entry> entries;
+        if (path != "/")
+            entries.push_back({"..", true});
+        while (position < data.size()) {
+            unsigned bits = 0;
+            uintmax_t bytes = 0;
+            std::time_t modified = 0;
+            const auto modeField = field();
+            const auto sizeField = field();
+            const auto dateField = field();
+            const auto name = field();
+            if (name.empty() || name == "." || name == ".." || name.find('/') != name.npos ||
+                !number(modeField, bits, 16))
+                throw std::runtime_error("The server returned an invalid directory entry.");
+            const auto type = bits & 0170000;
+            Entry entry{std::string(name), type == 0040000, type == 0100000};
+            if (number(sizeField, bytes))
+                entry.bytes = bytes;
+            if (number(dateField, modified))
+                entry.modified = modified;
+            entries.push_back(std::move(entry));
+        }
+        return entries;
+    }
+
     std::vector<Entry> listRemote(const std::string &path) const
     {
+        if (usesShell())
+            return listShellDirectory(path);
         const std::unique_ptr<sftp_dir_struct, decltype(&sftp_closedir)>
             dir(sftp_opendir(sftp.get(), path.c_str()), sftp_closedir);
         if (!dir)
@@ -647,6 +896,14 @@ private:
 
     std::string canonicalRemote(const std::string &candidate) const
     {
+        if (usesShell()) {
+            auto path = shellFileCommand("CWD", "cd -P " + shellArgument(candidate) + " && pwd -P",
+                                      "Resolve remote directory");
+            if (path.empty() || path.front() != '/' || path.back() != '\n')
+                throw std::runtime_error("The server returned an invalid absolute path.");
+            path.pop_back();
+            return path;
+        }
         const std::unique_ptr<char, decltype(&ssh_string_free_char)>
             path(sftp_canonicalize_path(sftp.get(), candidate.c_str()), ssh_string_free_char);
         if (!path)
@@ -696,6 +953,14 @@ private:
         return TProgram::deskTop->execView(dialog.get()) == cmOK ? input->data : "";
     }
 
+    void rememberDirectories()
+    {
+        const SftpDirectories current{localPath.u8string(), remotePath};
+        const auto &saved = connection->profile.sftp;
+        if (current.local != saved.local || current.remote != saved.remote)
+            onDirectoriesChanged(*connection, current);
+    }
+
     void goToFolder(const std::string &requested)
     {
         if (localSelected()) {
@@ -706,6 +971,7 @@ private:
             const auto directory = canonicalRemote(remoteDestination(requested));
             setRemote(directory, listRemote(directory));
         }
+        rememberDirectories();
     }
 
     void changeFolder()
@@ -763,13 +1029,6 @@ private:
                 insert(cancel);
                 cancel->select();
             }
-
-            TColorAttr mapColor(uchar index) override
-            {
-                if (index == 11)
-                    return TColorAttr(TColorRGB(0x9C0000), TColorRGB(0xFFFFFF));
-                return TColorAttr(TColorRGB(0xFFFFFF), TColorRGB(0x9C0000));
-            }
         };
 
         const Dialog dialog(new DeleteDialog(text));
@@ -804,6 +1063,10 @@ private:
 
     void deleteRemoteTree(const std::string &path)
     {
+        if (usesShell()) {
+            shellFileCommand("DELE", "rm -rf -- " + shellArgument(path), "Delete remote path");
+            return;
+        }
         const std::unique_ptr<sftp_attributes_struct, decltype(&sftp_attributes_free)>
             info(sftp_lstat(sftp.get(), path.c_str()), sftp_attributes_free);
         if (!info)
@@ -829,8 +1092,7 @@ private:
                 throw std::runtime_error("The local directory already exists.");
         } else {
             BlockingSsh blocking(*connection);
-            if (sftp_mkdir(sftp.get(), remoteDestination(requested).c_str(), 0755) != SSH_OK)
-                sshFailure(session(), "Could not create remote directory");
+            makeRemoteDirectory(remoteDestination(requested));
         }
         refreshSelectedPanel();
     }
@@ -860,16 +1122,13 @@ private:
             } else {
                 BlockingSsh blocking(*connection);
                 const auto destination = remoteDestination(requested);
-                const std::unique_ptr<sftp_attributes_struct, decltype(&sftp_attributes_free)>
-                    info(sftp_stat(sftp.get(), destination.c_str()), sftp_attributes_free);
-                const bool intoDirectory = info && info->type == SSH_FILEXFER_TYPE_DIRECTORY;
+                const bool intoDirectory = isRemoteDirectory(destination);
                 if (entries.size() > 1 && !intoDirectory)
                     throw std::runtime_error("Select an existing directory for multiple items.");
                 for (const auto &entry : entries) {
                     const auto from = joinRemote(remotePath, entry.name);
                     const auto to = intoDirectory ? joinRemote(destination, entry.name) : destination;
-                    if (sftp_rename(sftp.get(), from.c_str(), to.c_str()) != SSH_OK)
-                        sshFailure(session(), "Could not move remote item");
+                    moveRemoteItem(from, to);
                 }
             }
         } catch (...) {
@@ -900,18 +1159,23 @@ private:
         } else {
             BlockingSsh blocking(*connection);
             const auto path = joinRemote(remotePath, entry.name);
-            const RemoteFile input(sftp_open(sftp.get(), path.c_str(), O_RDONLY, 0));
-            if (!input)
-                sshFailure(session(), "Could not open the remote file");
-            char buffer[8192];
-            while (content.size() <= limit) {
-                const auto count = sftp_read(input.get(), buffer,
-                    std::min(sizeof(buffer), limit + 1 - content.size()));
-                if (count < 0)
-                    sshFailure(session(), "Could not read the remote file");
-                if (!count)
-                    break;
-                content.append(buffer, count);
+            if (usesShell()) {
+                content = shellFileCommand("RETR", "head -c " + std::to_string(limit + 1) + " -- " +
+                                        shellArgument(path), "Read remote file", limit + 1);
+            } else {
+                const RemoteFile input(sftp_open(sftp.get(), path.c_str(), O_RDONLY, 0));
+                if (!input)
+                    sshFailure(session(), "Could not open the remote file");
+                char buffer[8192];
+                while (content.size() <= limit) {
+                    const auto count = sftp_read(input.get(), buffer,
+                        std::min(sizeof(buffer), limit + 1 - content.size()));
+                    if (count < 0)
+                        sshFailure(session(), "Could not read the remote file");
+                    if (!count)
+                        break;
+                    content.append(buffer, count);
+                }
             }
         }
         showFileViewer(displayText(entry.name), content, limit);
@@ -951,7 +1215,6 @@ private:
             }
             return operation + " completed";
         });
-        status->drawView();
     }
 
     void finishTransfer()
@@ -965,7 +1228,6 @@ private:
             BlockingSsh blocking(*connection);
             setRemote(remotePath, listRemote(remotePath));
         });
-        status->drawView();
     }
 
     void sendTree(const fs::path &local, const std::string &remote)
@@ -977,8 +1239,7 @@ private:
         }
         if (!fs::is_directory(status))
             throw std::runtime_error("Only regular files and directories can be copied.");
-        if (sftp_mkdir(sftp.get(), remote.c_str(), 0755) != SSH_OK)
-            sshFailure(session(), "Could not create remote destination directory");
+        makeRemoteDirectory(remote);
         for (const auto &child : fs::directory_iterator(local))
             sendTree(child.path(), joinRemote(remote, child.path().filename().u8string()));
     }
@@ -998,11 +1259,108 @@ private:
                 receiveTree(joinRemote(remote, child.name), local / localName(child.name), child);
     }
 
+    void makeRemoteDirectory(const std::string &path)
+    {
+        if (usesShell()) {
+            shellFileCommand("MKD", "mkdir -- " + shellArgument(path), "Create remote directory");
+        } else if (sftp_mkdir(sftp.get(), path.c_str(), 0755) != SSH_OK) {
+            sshFailure(session(), "Could not create remote directory");
+        }
+    }
+
+    bool isRemoteDirectory(const std::string &path)
+    {
+        if (usesShell())
+            return shellFileCommand("STAT", "if test -d " + shellArgument(path) + "; then printf y; fi",
+                                 "Inspect remote path", 1) == "y";
+
+        const std::unique_ptr<sftp_attributes_struct, decltype(&sftp_attributes_free)>
+            info(sftp_stat(sftp.get(), path.c_str()), sftp_attributes_free);
+        return info && info->type == SSH_FILEXFER_TYPE_DIRECTORY;
+    }
+
+    void moveRemoteItem(const std::string &from, const std::string &to)
+    {
+        if (usesShell()) {
+            const auto source = shellArgument(from);
+            shellFileCommand("RENAME", "mv -nT -- " + source + " " + shellArgument(to) +
+                          " && test ! -e " + source + " && test ! -L " + source, "Move remote item");
+        } else if (sftp_rename(sftp.get(), from.c_str(), to.c_str()) != SSH_OK) {
+            sshFailure(session(), "Could not move remote item");
+        }
+    }
+
+    void sendShellFile(const fs::path &path, const std::string &remote, std::ifstream &input)
+    {
+        const auto bytes = fs::file_size(path);
+        const auto pattern = remote.substr(0, remote.find_last_of('/') + 1) + ".sshtv-upload.XXXXXXXX";
+        auto temp = remoteCommand(session(), "mktemp -d -- " + shellArgument(pattern),
+                                  "Create remote staging directory");
+        if (temp.empty() || temp.back() != '\n')
+            throw std::runtime_error("The server returned an invalid staging directory.");
+        temp.pop_back();
+        const auto prefix = pattern.substr(0, pattern.size() - 8);
+        if (temp.size() != prefix.size() + 8 || temp.compare(0, prefix.size(), prefix) != 0 ||
+            temp.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                                   prefix.size()) != temp.npos)
+            throw std::runtime_error("The server returned an invalid staging directory.");
+
+        const auto payload = shellArgument(joinRemote(temp, "payload"));
+        const auto cleanup = "rm -f -- " + payload + "; rmdir -- " + shellArgument(temp);
+        try {
+            {
+                const bool fish = mode == FileTransferMode::fish;
+                const auto header = "C0644 " + std::to_string(bytes) + " payload\n";
+                auto channel = startExec(session(), fish ?
+                    fishCommand("STOR", "umask 022; printf '### 001\\n'; cat > " + payload +
+                                " && test \"$(stat -c %s -- " + payload + ")\" = " + std::to_string(bytes)) :
+                    "scp -t -- " + shellArgument(temp));
+                if (fish) {
+                    fishReply(channel.get(), "### 001");
+                } else {
+                    scpAck(channel.get());
+                    writeChannel(channel.get(), header.data(), header.size());
+                    scpAck(channel.get());
+                }
+                char buffer[32768];
+                for (uintmax_t remaining = bytes; remaining;) {
+                    const auto size = std::min<uintmax_t>(remaining, sizeof(buffer));
+                    if (!input.read(buffer, static_cast<std::streamsize>(size)))
+                        throw std::runtime_error("Could not read the entire local source file.");
+                    writeChannel(channel.get(), buffer, static_cast<size_t>(size));
+                    remaining -= size;
+                }
+                if (!fish) {
+                    writeChannel(channel.get(), "", 1);
+                    scpAck(channel.get());
+                }
+                if (ssh_channel_send_eof(channel.get()) != SSH_OK)
+                    sshFailure(session(), "Could not finish sending the remote file");
+                if (fish)
+                    finishFishTransfer(channel.get(), "Shell Link upload");
+                else
+                    finishExec(channel.get(), "SCP upload");
+            }
+            remoteCommand(session(), "ln -T -- " + payload + " " + shellArgument(remote),
+                          "Publish remote file");
+        } catch (...) {
+            try { remoteCommand(session(), cleanup, "Remove remote staging directory"); }
+            catch (const std::exception &) {}
+            throw;
+        }
+        try { remoteCommand(session(), cleanup, "Remove remote staging directory"); }
+        catch (const std::exception &) {}
+    }
+
     void sendFile(const fs::path &path, const std::string &remote)
     {
         std::ifstream in(path, std::ios::binary);
         if (!in)
             throw std::runtime_error("Could not open the local source file.");
+        if (usesShell()) {
+            sendShellFile(path, remote, in);
+            return;
+        }
         RemoteFile out(sftp_open(sftp.get(), remote.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644));
         if (!out)
             sshFailure(session(), "Could not create remote destination");
@@ -1033,9 +1391,27 @@ private:
     {
         if (fs::exists(destination))
             throw std::runtime_error("The local destination already exists.");
-        const RemoteFile in(sftp_open(sftp.get(), remote.c_str(), O_RDONLY, 0));
-        if (!in)
-            sshFailure(session(), "Could not open the remote file");
+        ExecChannel channel;
+        RemoteFile in;
+        uint64_t remaining = 0;
+        if (mode == FileTransferMode::fish) {
+            const auto path = shellArgument(remote);
+            channel = startExec(session(), fishCommand("RETR",
+                "test -f " + path + " && stat -L -c %s -- " + path +
+                " && printf '### 100\\n' && cat -- " + path));
+            if (ssh_channel_send_eof(channel.get()) != SSH_OK)
+                sshFailure(session(), "Could not start receiving the remote file");
+            remaining = fishReceiveHeader(channel.get());
+        } else if (mode == FileTransferMode::scp) {
+            if (remote.substr(remote.find_last_of('/') + 1).find_first_of("\r\n") != remote.npos)
+                throw std::runtime_error("Legacy SCP cannot download a filename containing a line break.");
+            channel = startExec(session(), "scp -f -- " + shellArgument(remote));
+            remaining = scpReceiveHeader(channel.get(), remote);
+        } else {
+            in.reset(sftp_open(sftp.get(), remote.c_str(), O_RDONLY, 0));
+            if (!in)
+                sshFailure(session(), "Could not open the remote file");
+        }
         auto tempDir = destination.parent_path() / ".sshtv-transfer";
         for (unsigned suffix = 1; !fs::create_directory(tempDir); ++suffix)
             tempDir = destination.parent_path() / (".sshtv-transfer-" + std::to_string(suffix));
@@ -1047,13 +1423,28 @@ private:
                 throw std::runtime_error("Could not create the local download.");
             char buffer[32768];
             while (true) {
-                const auto count = sftp_read(in.get(), buffer, sizeof(buffer));
-                if (count < 0)
+                if (channel && remaining == 0)
+                    break;
+                const auto count = channel ?
+                    ssh_channel_read_timeout(channel.get(), buffer,
+                        static_cast<uint32_t>(std::min<uint64_t>(remaining, sizeof(buffer))), 0, 8000) :
+                    sftp_read(in.get(), buffer, sizeof(buffer));
+                if (count < 0 || (channel && count == 0))
                     sshFailure(session(), "Could not read the remote file");
+                if (channel)
+                    remaining -= count;
                 if (!count)
                     break;
                 if (!out.write(buffer, count))
                     throw std::runtime_error("Could not write the local download.");
+            }
+            if (mode == FileTransferMode::fish) {
+                finishFishTransfer(channel.get(), "Shell Link download");
+            } else if (channel) {
+                scpAck(channel.get());
+                writeChannel(channel.get(), "", 1);
+                ssh_channel_send_eof(channel.get());
+                finishExec(channel.get(), "SCP download");
             }
             out.close();
             if (!out)
@@ -1081,7 +1472,8 @@ private:
 
 } // namespace
 
-TWindow *createFileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection)
+TWindow *createFileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
+                           FileTransferMode mode, SftpDirectoryChanged onDirectoriesChanged)
 {
-    return new FileManager(bounds, std::move(connection));
+    return new FileManager(bounds, std::move(connection), mode, std::move(onDirectoriesChanged));
 }

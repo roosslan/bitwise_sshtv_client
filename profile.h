@@ -23,6 +23,11 @@ inline constexpr std::array algorithmFields{
 
 using AlgorithmLists = std::array<std::vector<std::string>, algorithmFields.size()>;
 
+struct SftpDirectories {
+    std::string local;
+    std::string remote;
+};
+
 struct Profile {
     std::string host;
     std::string user;
@@ -30,9 +35,12 @@ struct Profile {
     int port = 22;
     AlgorithmLists algorithms;
     std::vector<ForwardRule> tunnels;
+    SftpDirectories sftp;
 };
 
 void validate(const Profile &profile);
 void validateForwardings(const std::vector<ForwardRule> &rules);
 Profile loadProfile(const std::filesystem::path &path);
 void saveProfile(const std::filesystem::path &path, const Profile &profile);
+bool sameServer(const Profile &left, const Profile &right);
+void saveSftpDirectories(const std::filesystem::path &path, const Profile &profile);

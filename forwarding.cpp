@@ -459,6 +459,7 @@ private:
 TWindow *createForwardingWindow(TRect bounds, Session session, std::vector<ForwardRule> rules)
 {
     auto window = std::make_unique<TWindow>(bounds, "Port forwardings", wnNoNumber);
+    window->helpCtx = forwardingContext;
     auto bar = std::make_unique<TScrollBar>(TRect(window->size.x - 1, 1,
                                                 window->size.x, window->size.y - 1));
     bar->growMode = gfGrowLoX | gfGrowHiX | gfGrowHiY;

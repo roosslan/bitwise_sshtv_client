@@ -34,10 +34,14 @@
 #include <tvision/tv.h>
 
 #include "connection.h"
+#include <functional>
 #include <string>
 
 constexpr ushort cmSsh = 100;
 constexpr ushort cmSftp = 101;
+constexpr ushort cmScp = 119;
+constexpr ushort cmFish = 125;
+constexpr ushort cmReconnect = 126;
 constexpr ushort cmLoadProfile = 102;
 constexpr ushort cmSaveProfile = 103;
 constexpr ushort cmLog = 104;
@@ -47,7 +51,6 @@ constexpr ushort cmCopyFile = 107;
 constexpr ushort cmChangeFolder = 108;
 constexpr ushort cmSaveProfileAs = 109;
 constexpr ushort cmEditForwardings = 110;
-constexpr ushort cmStartForwardings = 111;
 constexpr ushort cmRecycle = 112;
 constexpr ushort cmViewFile = 113;
 constexpr ushort cmEditFile = 114;
@@ -61,6 +64,7 @@ constexpr ushort cmEncryption = 122;
 constexpr ushort cmIntegrity = 123;
 constexpr ushort cmCompression = 124;
 constexpr ushort fileContext = 107;
+constexpr ushort forwardingContext = 109;
 constexpr ushort terminalContext = 108;
 
 std::string displayText(std::string text);
@@ -69,7 +73,10 @@ void showError(const std::string &text);
 bool confirm(const std::string &text);
 TWindow *createTerminal(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
                         const std::string &editPath = {});
-TWindow *createFileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection);
+void reconnectTerminal(TWindow &window, std::shared_ptr<InteractiveConnection> connection);
+using SftpDirectoryChanged = std::function<void(InteractiveConnection &, const SftpDirectories &)>;
+TWindow *createFileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
+                           FileTransferMode mode, SftpDirectoryChanged onDirectoriesChanged);
 
 struct DestroyDialog {
     void operator()(TDialog *dialog) const { TObject::destroy(dialog); }
@@ -81,18 +88,18 @@ TInputLine *addField(TDialog &dialog, int row, const char *label, int limit,
 void addButtons(TDialog &dialog, const char *primary);
 Dialog makeDialog(int width, int height, const char *title);
 void editAlgorithms(AlgorithmGroup group, std::vector<std::string> &selection);
-void editForwardings(std::vector<ForwardRule> &rules);
+bool editForwardings(std::vector<ForwardRule> &rules);
 TWindow *createForwardingWindow(TRect bounds, Session session, std::vector<ForwardRule> rules);
-class CyanWindow : public TWindow {
+class BlueWindow : public TWindow {
 public:
-    CyanWindow(TRect bounds, const std::string &title, bool blue = false) :
-        TWindowInit(initFrame), TWindow(bounds, title.c_str(), wnNoNumber), blue(blue) {}
+    BlueWindow(TRect bounds, const std::string &title) :
+        TWindowInit(initFrame), TWindow(bounds, title.c_str(), wnNoNumber) {}
 
     TColorAttr mapColor(uchar index) override
     {
-        const TColorRGB foreground(blue ? 0xF2F2F2 : 0x101010);
-        const TColorRGB background(blue ? 0x0037DA : 0x3A96DD);
-        const TColorRGB highlight(blue ? 0x264E9B : 0x0037DA);
+        const TColorRGB foreground(0xF2F2F2);
+        const TColorRGB background(0x0037DA);
+        const TColorRGB highlight(0x264E9B);
         if (index == 3 || index == 7)
             return TColorAttr(TColorRGB(0xF2F2F2), highlight);
         return TColorAttr(foreground, background);
@@ -106,7 +113,4 @@ public:
             return;
         }
         TWindow::handleEvent(event);
-    }
-private:
-    bool blue;
-};
+    }};

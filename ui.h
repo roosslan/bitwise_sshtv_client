@@ -42,6 +42,7 @@ constexpr ushort cmSftp = 101;
 constexpr ushort cmScp = 119;
 constexpr ushort cmFish = 125;
 constexpr ushort cmReconnect = 126;
+constexpr ushort cmLicense = 127;
 constexpr ushort cmLoadProfile = 102;
 constexpr ushort cmSaveProfile = 103;
 constexpr ushort cmLog = 104;

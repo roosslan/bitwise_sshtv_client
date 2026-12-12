@@ -33,3 +33,28 @@ if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'Installer 
 $versioned = Join-Path $dist "Bitwise-SSHTV-${Version}-win-x64-Setup.exe"
 Move-Item -LiteralPath $installer -Destination $versioned -Force
 Write-Host "Built $versioned"
+
+$cabName = "Bitwise-SSHTV-${Version}-win-x64-Portable.cab"
+$cab = Join-Path $dist $cabName
+$directives = Join-Path $work 'portable.ddf'
+@"
+.Set Cabinet=ON
+.Set Compress=ON
+.Set CompressionType=MSZIP
+.Set CabinetNameTemplate=$cabName
+.Set DiskDirectoryTemplate=dist
+.Set MaxDiskSize=0
+.Set InfFileName=portable.inf
+.Set RptFileName=portable.rpt
+payload\bitwise_sshtv.exe bitwise_sshtv.exe
+"@ | Set-Content -LiteralPath $directives -Encoding ascii
+Push-Location $work
+try {
+    & makecab.exe /V0 /F portable.ddf
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $cab -PathType Leaf)) {
+        throw 'Could not build the portable CAB.'
+    }
+} finally {
+    Pop-Location
+}
+Write-Host "Built $cab"

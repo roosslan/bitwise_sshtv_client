@@ -33,6 +33,11 @@ struct SshPassword {
     }
 };
 
+bool authenticateSshKeyOrNone(ssh_session session);
+bool supportsSshPassword(ssh_session session);
+int authenticateSshPassword(ssh_session session, const char *password);
+void authenticateCachedSsh(ssh_session session, const SshPassword *password);
+
 inline const char *fileManagerTitle(FileTransferMode mode)
 {
     switch (mode) {
@@ -51,8 +56,9 @@ struct InteractiveConnection {
     Profile profile;
     std::filesystem::path profilePath;
     std::mutex io;
-    std::unique_ptr<SshPassword> password;
+    std::shared_ptr<const SshPassword> password;
     bool shellOpen = false;
+    bool shellExited = false;
     TWindow *terminal = nullptr;
     std::array<TWindow *, static_cast<size_t>(FileTransferMode::count)> fileManagers{};
 

@@ -1,6 +1,8 @@
+#define Uses_TClipboard
 #include "ui.h"
 
 #include <vterm.h>
+#include <libssh/callbacks.h>
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -76,6 +78,9 @@ public:
         TView(bounds), connection(std::move(connection)), editor(!editPath.empty()),
         terminal(vterm_new(std::max(1, size.y), std::max(1, size.x)), vterm_free)
     {
+        ssh_callbacks_init(&channelCallbacks);
+        channelCallbacks.userdata = this;
+        channelCallbacks.channel_exit_status_function = recordExitStatus;
         channel = openChannel(*this->connection, editPath);
         if (!terminal)
             throw std::runtime_error("Could not allocate the terminal emulator.");
@@ -116,6 +121,7 @@ public:
 
     void reconnect(std::shared_ptr<InteractiveConnection> next)
     {
+        receivedExitStatus = false;
         auto opened = openChannel(*next, {});
         auto *window = connection->terminal;
         connection->terminal = nullptr;
@@ -127,6 +133,7 @@ public:
         closed = false;
         needsResize = false;
         outbound.clear();
+        selectionStart = selectionEnd = -1;
         constexpr std::string_view message = "\r\n[SSH reconnected]\r\n";
         vterm_input_write(terminal.get(), message.data(), message.size());
         showCursor();
@@ -135,6 +142,7 @@ public:
 
     void changeBounds(const TRect &bounds) override
     {
+        selectionStart = selectionEnd = -1;
         TView::changeBounds(bounds);
         vterm_set_size(terminal.get(), std::max(1, size.y), std::max(1, size.x));
         scrollOffset = std::min(scrollOffset, static_cast<int>(history.size()));
@@ -145,16 +153,28 @@ public:
     {
         TDrawBuffer row;
         const TColorAttr fallback(TColorRGB(0, 255, 0), TColorRGB(0, 0, 0));
+        const auto range = std::minmax(selectionStart, selectionEnd);
         for (int y = 0; y < size.y; ++y) {
             row.moveChar(0, ' ', fallback, size.x);
             for (int x = 0; x < size.x; ++x) {
                 VTermScreenCell cell{};
-                if (!displayCell(y, x, cell) || cell.chars[0] == UINT32_MAX)
+                const int index = y * size.x + x;
+                const bool selected = index >= range.first && index <= range.second;
+                if (!displayCell(y, x, cell)) {
+                    if (selected)
+                        row.putAttribute(x, TColorAttr(TColorRGB(0, 0, 0), TColorRGB(192, 192, 192)));
+                    continue;
+                }
+                if (cell.chars[0] == UINT32_MAX)
                     continue;
                 auto fg = rgb(screen, cell.fg);
                 auto bg = rgb(screen, cell.bg);
                 if (cell.attrs.reverse)
                     std::swap(fg, bg);
+                if (selected) {
+                    fg = TColorRGB(0, 0, 0);
+                    bg = TColorRGB(192, 192, 192);
+                }
                 ushort style = 0;
                 if (cell.attrs.bold) style |= slBold;
                 if (cell.attrs.italic) style |= slItalic;
@@ -191,6 +211,16 @@ public:
             pump();
             return;
         }
+        if (event.what == evMouseDown && (event.mouse.buttons & mbLeftButton)) {
+            selectWithMouse(event);
+            return;
+        }
+        if (event.what == evMouseDown && (event.mouse.buttons & mbRightButton)) {
+            if (!closed)
+                TClipboard::requestText();
+            clearEvent(event);
+            return;
+        }
         if (event.what == evMouseWheel && mouseInView(event.mouse.where)) {
             if (event.mouse.wheel == mwUp || event.mouse.wheel == mwDown) {
                 scrollHistory(event.mouse.wheel == mwUp ? 3 : -3);
@@ -210,6 +240,10 @@ public:
         }
         if (closed)
             return;
+        if (key.controlKeyState & kbPaste) {
+            pasteInput(event);
+            return;
+        }
         auto code = terminalKey(key.keyCode);
         static constexpr std::array<ushort, 12> functionKeys{
             kbF1, kbF2, kbF3, kbF4, kbF5, kbF6, kbF7, kbF8, kbF9, kbF10, kbF11, kbF12};
@@ -226,14 +260,47 @@ public:
             outbound.push_back(static_cast<char>(key.charScan.charCode));
         else
             return;
-        if (scrollOffset)
-            scrollHistory(-scrollOffset);
+        returnToLiveOutput();
         clearEvent(event);
     }
 
 private:
+    void returnToLiveOutput()
+    {
+        if (scrollOffset) {
+            scrollHistory(-scrollOffset);
+        } else if (selectionStart >= 0) {
+            selectionStart = selectionEnd = -1;
+            drawView();
+        }
+    }
+
+    void pasteInput(TEvent &event)
+    {
+        // Turbo Vision delivers clipboard text as consecutive kbPaste events.
+        // Keep the entire paste inside one bracketed-paste sequence.
+        vterm_keyboard_start_paste(terminal.get());
+        TEvent next = event;
+        do {
+            const auto &key = next.keyDown;
+            for (size_t i = 0; i < key.textLength; ++i) {
+                const auto ch = static_cast<unsigned char>(key.text[i]);
+                if ((ch >= 0x20 && ch != 0x7f) || ch == '\n' || ch == '\t')
+                    outbound += static_cast<char>(ch);
+            }
+            next.getKeyEvent();
+        } while (next.what == evKeyDown && (next.keyDown.controlKeyState & kbPaste));
+        vterm_keyboard_end_paste(terminal.get());
+        if (next.what != evNothing)
+            putEvent(next);
+        returnToLiveOutput();
+        clearEvent(event);
+    }
+
     std::shared_ptr<InteractiveConnection> connection;
     bool editor;
+    ssh_channel_callbacks_struct channelCallbacks{};
+    bool receivedExitStatus = false;
     Channel channel;
     ssh_session session() const { return connection->session.get(); }
     Emulator terminal;
@@ -245,6 +312,67 @@ private:
     int scrollOffset = 0;
     bool alternateScreen = false;
     bool cursorVisible = true;
+    int selectionStart = -1;
+    int selectionEnd = -1;
+
+    int selectionIndex(TPoint where)
+    {
+        const auto local = makeLocal(where);
+        const int row = std::clamp<int>(local.y, 0, size.y - 1);
+        int column = std::clamp<int>(local.x, 0, size.x - 1);
+        VTermScreenCell cell{};
+        while (column > 0 && displayCell(row, column, cell) && cell.chars[0] == UINT32_MAX)
+            --column;
+        return row * size.x + column;
+    }
+
+    void selectWithMouse(TEvent &event)
+    {
+        const int anchor = selectionIndex(event.mouse.where);
+        selectionStart = selectionEnd = -1;
+        drawView();
+        while (event.what != evMouseUp) {
+            mouseEvent(event, evMouseMove);
+            const int end = selectionIndex(event.mouse.where);
+            if (end != anchor || selectionStart >= 0) {
+                selectionStart = anchor;
+                selectionEnd = end;
+                drawView();
+            }
+        }
+        if (selectionStart >= 0)
+            copySelection();
+        clearEvent(event);
+    }
+
+    void copySelection()
+    {
+        const auto range = std::minmax(selectionStart, selectionEnd);
+        std::string text;
+        size_t rowStart = 0;
+        for (int index = range.first; index <= range.second; ++index) {
+            const int column = index % size.x;
+            VTermScreenCell cell{};
+            if (!displayCell(index / size.x, column, cell) || cell.chars[0] == 0) {
+                text += ' ';
+            } else if (cell.chars[0] != UINT32_MAX) {
+                for (auto ch : cell.chars) {
+                    if (ch == 0)
+                        break;
+                    appendUtf8(text, ch);
+                }
+            }
+            if (column == size.x - 1 || index == range.second) {
+                while (text.size() > rowStart && text.back() == ' ')
+                    text.pop_back();
+                if (index != range.second)
+                    text += '\n';
+                rowStart = text.size();
+            }
+        }
+        if (!text.empty())
+            TClipboard::setText(text);
+    }
 
     void scrollHistory(int lines)
     {
@@ -253,6 +381,7 @@ private:
         const auto offset = std::clamp(scrollOffset + lines, 0, static_cast<int>(history.size()));
         if (offset != scrollOffset) {
             scrollOffset = offset;
+            selectionStart = selectionEnd = -1;
             drawView();
         }
     }
@@ -322,12 +451,18 @@ private:
         BlockingSsh blocking(target);
         auto ssh = target.session.get();
         Channel opened(ssh_channel_new(ssh));
-        if (!opened || ssh_channel_open_session(opened.get()) != SSH_OK ||
+        if (!opened || ssh_set_channel_callbacks(opened.get(), &channelCallbacks) != SSH_OK ||
+            ssh_channel_open_session(opened.get()) != SSH_OK ||
             ssh_channel_request_pty_size(opened.get(), "xterm-256color", size.x, size.y) != SSH_OK ||
             (editor ? ssh_channel_request_exec(opened.get(), editCommand(editPath).c_str()) :
                       ssh_channel_request_shell(opened.get())) != SSH_OK)
             sshFailure(ssh, editor ? "Could not start remote vi" : "Could not open the SSH shell");
         return opened;
+    }
+
+    static void recordExitStatus(ssh_session, ssh_channel, int, void *user)
+    {
+        static_cast<TerminalView *>(user)->receivedExitStatus = true;
     }
 
     static void appendOutput(const char *text, size_t length, void *self)
@@ -342,6 +477,11 @@ private:
         outbound.clear();
         if (!editor)
             connection->shellOpen = false;
+        if (!editor && receivedExitStatus) {
+            connection->shellExited = true;
+            logLine("SSH shell exited");
+            return;
+        }
         hideCursor();
         vterm_input_write(terminal.get(), reason, std::char_traits<char>::length(reason));
         logLine(reason + 2);
@@ -373,6 +513,7 @@ private:
             if (read == 0 || read == SSH_AGAIN)
                 read = ssh_channel_read_nonblocking(channel.get(), data, sizeof(data), 1);
             if (read > 0) {
+                selectionStart = selectionEnd = -1;
                 vterm_input_write(terminal.get(), data, read);
                 changed = true;
             } else {

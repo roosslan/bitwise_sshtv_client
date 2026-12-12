@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(BitwiseSSHTV VERSION 2.1.0 LANGUAGES C CXX)
 
-set(BITWISE_SSHTV_VERSION "${PROJECT_VERSION}" CACHE STRING "Version shown in About and used by CI")
+set(BITWISE_SSHTV_VERSION "" CACHE STRING "Override the executable version")
+if(BITWISE_SSHTV_VERSION STREQUAL "")
+    set(BITWISE_SSHTV_VERSION "${PROJECT_VERSION}")
+endif()
 if(NOT BITWISE_SSHTV_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
     message(FATAL_ERROR "BITWISE_SSHTV_VERSION must have the form major.minor.patch")
 endif()
@@ -60,10 +63,13 @@ target_compile_definitions(bitwise_sshtv PRIVATE BITWISE_SSHTV_VERSION="${BITWIS
 target_link_libraries(bitwise_sshtv PRIVATE tvision ${ssh_target} vterm tomlplusplus::tomlplusplus Threads::Threads)
 if(WIN32)
     enable_language(RC)
+    string(REPLACE "." "," BITWISE_SSHTV_WINDOWS_VERSION "${BITWISE_SSHTV_VERSION}")
+    configure_file(assets/sshtv-version.h.in sshtv-version.h @ONLY)
     target_sources(bitwise_sshtv PRIVATE assets/sshtv.rc)
     set_property(SOURCE assets/sshtv.rc APPEND PROPERTY OBJECT_DEPENDS
                  "${CMAKE_CURRENT_SOURCE_DIR}/assets/ssh.ico")
-    target_include_directories(bitwise_sshtv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+    target_include_directories(bitwise_sshtv PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets" "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(bitwise_sshtv PRIVATE ws2_32 ole32 shell32 uuid)
 else()
     find_package(PkgConfig REQUIRED)

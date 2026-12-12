@@ -21,7 +21,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: bitwise-sshtv-${{ steps.build.outputs.version }}-windows-x64
-          path: build/ci/dist/*-Setup.exe
+          path: |
+            build/ci/dist/*-Setup.exe
+            build/ci/dist/*-Portable.cab
           if-no-files-found: error
 
   publish-release:
@@ -35,7 +37,7 @@ jobs:
         with:
           name: bitwise-sshtv-${{ needs.windows-installer.outputs.version }}-windows-x64
           path: release
-      - name: Publish installer on GitHub Releases
+      - name: Publish installer and portable CAB on GitHub Releases
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,16 +45,20 @@ jobs:
         run: |
           set -euo pipefail
           tag="v$VERSION"
-          asset="release/Bitwise-SSHTV-${VERSION}-win-x64-Setup.exe"
-          test -f "$asset"
+          assets=("release/Bitwise-SSHTV-${VERSION}-win-x64-Setup.exe"
+                  "release/Bitwise-SSHTV-${VERSION}-win-x64-Portable.cab")
+          for asset in "${assets[@]}"; do test -f "$asset"; done
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
-              grep -Fxq "${asset##*/}" || gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
+            names="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            for asset in "${assets[@]}"; do
+              grep -Fxq "${asset##*/}" <<< "$names" ||
+                gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
+            done
           else
             flags=(--latest)
             if [[ "$GITHUB_REF_NAME" != trunk ]]; then
               flags=(--prerelease --latest=false)
             fi
-            gh release create "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "Bitwise SSHTV Client $VERSION" --generate-notes "${flags[@]}"
           fi

@@ -18,9 +18,14 @@ struct ChannelDeleter {
 using Channel = std::unique_ptr<ssh_channel_struct, ChannelDeleter>;
 using Emulator = std::unique_ptr<VTerm, decltype(&vterm_free)>;
 
-TColor rgb(VTermScreen *screen, VTermColor color)
+TColor rgb(VTermScreen *screen, VTermColor color, bool foreground = false)
 {
     vterm_screen_convert_color_to_rgb(screen, &color);
+    if (foreground && color.rgb.red == 0 && color.rgb.green != 0 && color.rgb.blue == 0)
+        return TColorRGB(0, 255, 0);
+    if (foreground && ((color.rgb.red == 22 && color.rgb.green == 198 && color.rgb.blue == 12) ||
+                       (color.rgb.red == 21 && color.rgb.green == 197 && color.rgb.blue == 13)))
+        return TColorRGB(0, 255, 0);
     return TColorRGB(color.rgb.red, color.rgb.green, color.rgb.blue);
 }
 
@@ -95,6 +100,11 @@ public:
         vterm_color_rgb(&fg, 0, 255, 0);
         vterm_color_rgb(&bg, 0, 0, 0);
         vterm_screen_set_default_colors(screen, &fg, &bg);
+        // Shell prompts can request ANSI green (SGR 32) explicitly.
+        constexpr int ansiGreen = 2;
+        constexpr int ansiBrightGreen = 10;
+        vterm_state_set_palette_color(vterm_obtain_state(terminal.get()), ansiGreen, &fg);
+        vterm_state_set_palette_color(vterm_obtain_state(terminal.get()), ansiBrightGreen, &fg);
         VTermScreenCallbacks const static callbacks{
             nullptr, nullptr, nullptr, setTerminalProperty, nullptr, nullptr,
             pushHistoryLine, popHistoryLine, clearHistory};
@@ -158,7 +168,7 @@ public:
             row.moveChar(0, ' ', fallback, size.x);
             for (int x = 0; x < size.x; ++x) {
                 VTermScreenCell cell{};
-                const int index = y * size.x + x;
+                const int index = (firstVisibleRow() + y) * size.x + x;
                 const bool selected = index >= range.first && index <= range.second;
                 if (!displayCell(y, x, cell)) {
                     if (selected)
@@ -167,10 +177,10 @@ public:
                 }
                 if (cell.chars[0] == UINT32_MAX)
                     continue;
-                auto fg = rgb(screen, cell.fg);
-                auto bg = rgb(screen, cell.bg);
                 if (cell.attrs.reverse)
-                    std::swap(fg, bg);
+                    std::swap(cell.fg, cell.bg);
+                auto fg = rgb(screen, cell.fg, true);
+                auto bg = rgb(screen, cell.bg);
                 if (selected) {
                     fg = TColorRGB(0, 0, 0);
                     bg = TColorRGB(192, 192, 192);
@@ -204,11 +214,49 @@ public:
             showCursor();
     }
 
+    void addEditCommands(TCommandSet &commands) const
+    {
+        if (selectionStart >= 0)
+            commands += cmCopy;
+        if (!closed)
+            commands += cmPaste;
+        if (size.x > 0 && size.y > 0)
+            commands += cmSelectAllText;
+    }
+
     void handleEvent(TEvent &event) override
     {
         TView::handleEvent(event);
+        if (event.what == evCommand) {
+            switch (event.message.command) {
+            case cmCopy:
+                if (selectionStart >= 0)
+                    copySelection();
+                break;
+            case cmPaste:
+                if (!closed)
+                    TClipboard::requestText();
+                break;
+            case cmSelectAllText: {
+                if (size.x <= 0 || size.y <= 0)
+                    return;
+                const int historyRows = static_cast<int>(history.size());
+                selectionStart = alternateScreen ? historyRows * size.x : 0;
+                selectionEnd = (historyRows + size.y) * size.x - 1;
+                drawView();
+                break;
+            }
+            default:
+                return;
+            }
+            clearEvent(event);
+            return;
+        }
         if (event.what == evBroadcast && event.message.command == cmTimerExpired) {
-            pump();
+            if (dragAnchor >= 0)
+                updateSelectionDrag(true);
+            else
+                pump();
             return;
         }
         if (event.what == evMouseDown && (event.mouse.buttons & mbLeftButton)) {
@@ -242,6 +290,12 @@ public:
             return;
         if (key.controlKeyState & kbPaste) {
             pasteInput(event);
+            return;
+        }
+        const TKey hotkey(key.keyCode, key.controlKeyState);
+        if (hotkey == kbShiftIns || hotkey == kbCtrlV) {
+            TClipboard::requestText();
+            clearEvent(event);
             return;
         }
         auto code = terminalKey(key.keyCode);
@@ -314,6 +368,8 @@ private:
     bool cursorVisible = true;
     int selectionStart = -1;
     int selectionEnd = -1;
+    int dragAnchor = -1;
+    TPoint dragPoint{};
 
     int selectionIndex(TPoint where)
     {
@@ -323,26 +379,44 @@ private:
         VTermScreenCell cell{};
         while (column > 0 && displayCell(row, column, cell) && cell.chars[0] == UINT32_MAX)
             --column;
-        return row * size.x + column;
+        return (firstVisibleRow() + row) * size.x + column;
     }
 
     void selectWithMouse(TEvent &event)
     {
-        const int anchor = selectionIndex(event.mouse.where);
+        dragPoint = event.mouse.where;
+        dragAnchor = selectionIndex(dragPoint);
         selectionStart = selectionEnd = -1;
         drawView();
         while (event.what != evMouseUp) {
             mouseEvent(event, evMouseMove);
-            const int end = selectionIndex(event.mouse.where);
-            if (end != anchor || selectionStart >= 0) {
-                selectionStart = anchor;
-                selectionEnd = end;
-                drawView();
-            }
+            dragPoint = event.mouse.where;
+            updateSelectionDrag(false);
         }
+        dragAnchor = -1;
         if (selectionStart >= 0)
             copySelection();
         clearEvent(event);
+    }
+
+    void updateSelectionDrag(bool autoScroll)
+    {
+        const int previousOffset = scrollOffset;
+        if (autoScroll && selectionStart >= 0 && !alternateScreen) {
+            const int row = makeLocal(dragPoint).y;
+            if (row <= 0)
+                scrollOffset = std::min(scrollOffset + 1, static_cast<int>(history.size()));
+            else if (row >= size.y - 1)
+                scrollOffset = std::max(0, scrollOffset - 1);
+        }
+        const int end = selectionIndex(dragPoint);
+        if (end != dragAnchor || selectionStart >= 0) {
+            const bool changed = selectionStart != dragAnchor || selectionEnd != end;
+            selectionStart = dragAnchor;
+            selectionEnd = end;
+            if (changed || scrollOffset != previousOffset)
+                drawView();
+        }
     }
 
     void copySelection()
@@ -353,7 +427,7 @@ private:
         for (int index = range.first; index <= range.second; ++index) {
             const int column = index % size.x;
             VTermScreenCell cell{};
-            if (!displayCell(index / size.x, column, cell) || cell.chars[0] == 0) {
+            if (!bufferCell(index / size.x, column, cell) || cell.chars[0] == 0) {
                 text += ' ';
             } else if (cell.chars[0] != UINT32_MAX) {
                 for (auto ch : cell.chars) {
@@ -386,12 +460,22 @@ private:
         }
     }
 
+    int firstVisibleRow() const
+    {
+        return static_cast<int>(history.size()) - scrollOffset;
+    }
+
     bool displayCell(int row, int column, VTermScreenCell &cell)
     {
-        const int screenRow = row - scrollOffset;
-        if (screenRow >= 0)
-            return vterm_screen_get_cell(screen, {screenRow, column}, &cell);
-        const auto &line = history[static_cast<int>(history.size()) + screenRow];
+        return bufferCell(firstVisibleRow() + row, column, cell);
+    }
+
+    bool bufferCell(int row, int column, VTermScreenCell &cell)
+    {
+        const int historyRows = static_cast<int>(history.size());
+        if (row >= historyRows)
+            return vterm_screen_get_cell(screen, {row - historyRows, column}, &cell);
+        const auto &line = history[row];
         if (static_cast<size_t>(column) >= line.size())
             return false;
         cell = line[column];
@@ -543,6 +627,12 @@ public:
 };
 
 } // namespace
+
+void addTerminalEditCommands(TView *view, TCommandSet &commands)
+{
+    if (const auto *terminal = dynamic_cast<TerminalView *>(view))
+        terminal->addEditCommands(commands);
+}
 
 TWindow *createTerminal(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
                         const std::string &editPath)

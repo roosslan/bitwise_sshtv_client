@@ -4,9 +4,13 @@ A C++17 terminal-based SSH and SFTP client for Windows 10/11 x64 and Linux. The 
 
 ## Using the client
 
+**Options → File manager** sets the local and remote directories to open in new file manager windows. Leave a path empty to use the last directory for that panel. Both settings belong to the TOML profile.
+
 - **SSH connection** opens automatically at startup with the restored connection details. Choose **Connect** to start the session, or cancel and press **F2** to reopen the dialog. After signing in, press **F2** in the SSH terminal or choose **Session → SFTP file manager** to open SFTP on the same connection.
-- **F4** loads a TOML profile and opens **SSH connection** with that profile's settings. **F6** saves the current profile. **Shift+F6** opens **Save profile as...**. In either profile dialog, choose **History** or press **Down** in the path field to pick a recently loaded or saved profile. **Browse...** opens the standard Turbo Vision file dialog. In its file list, **Backspace** opens the parent directory. Saving uses the current host, port, user, and key path. At startup, the client restores the last named profile or the Host, User, Port, and private key path of the last connection entered without a saved profile.
-- **F8** opens the log. In the SSH terminal, use **Ctrl+F8**. **Esc** closes the log and file preview.
+- **F4** loads a TOML profile and opens **SSH connection** with that profile's settings. **F6** saves the current profile. **Shift+F6** opens **Save profile as...**. In either profile dialog, click the arrow inside **File path** or press **Down** in that field to choose a recently loaded or saved profile. **Browse...** opens the standard Turbo Vision file dialog. In its file list, **Backspace** opens the parent directory. Saving uses the current host, port, user, and key path. At startup, the client restores the last named profile or the Host, User, Port, and private key path of the last connection entered without a saved profile.
+- When an SSH server uses keyboard-interactive sign-in, the client shows its prompts in order and masks answers the server marks as hidden.
+- **F9** opens the log. **Esc** closes the log and file preview.
+- After an SSH connection drops, press **F1** in its terminal window to reconnect.
 - In dialog fields, **Ctrl+Insert** copies selected text and **Shift+Insert** pastes from the clipboard. Password fields allow pasting.
 - **Options → Colors** opens the standard Turbo Vision palette editor. The terminal starts with RGB(0, 255, 0) text on black and honors colors set by remote applications.
 - **Help → About...** shows the version and credits. **Help → License...** shows the project's license status.
@@ -21,11 +25,12 @@ In SFTP, local files are on the left and remote files are on the right. Both pan
 | F6 | Rename or move |
 | F7 | Create a directory |
 | F8 | Delete |
+| F9 | Show log |
 | F10 | Close SFTP |
 
 Copy, move, and delete use marked items or the focused row. Local deletion uses the system Trash. Remote deletion asks for confirmation before removing items on the server. Copies run in the background and report filename conflicts. Local editing uses vi on PATH, with vim.exe as a fallback on Windows. Remote editing uses vi on the server.
 
-Press **F2** from the file manager to open a fresh SSH terminal with the current login. **F5** copies to the other panel. In the **F6** dialog, choose **To other panel** to transfer and then remove the source, or enter a destination path to move on the same side. Directory navigation remains available while transfers run, and the progress bar shows the current file's percentage.
+Press **F2** from the file manager to open a fresh SSH terminal with the current login. **F5** copies to the other panel. **F6** accepts a new name to rename the item in its current panel or a destination path to move it to the other panel. The path starts with the opposite panel’s directory. Directory navigation remains available while transfers run, and the progress bar shows the current file's percentage.
 
 After an interrupted SFTP upload or download, you can keep the `.bitwise-sshtv-part` file. Repeat the operation with the same source and destination to resume after the client compares the saved prefix with the source. If the partial file differs, it is kept unchanged. SCP and Shell Link do not resume partial transfers.
 
@@ -115,10 +120,15 @@ cmake --build build --parallel
 ./build/bitwise_sshtv
 ```
 
-## Windows installers and releases
+## CI builds and releases
+
+GitLab CI builds the Linux executable on push in the `debian-build` job. Assign the
+`debian-12` tag to the Debian 12 project runner, use the Shell executor, and install
+the Debian build dependencies listed above on the runner host. Download
+`bitwise_sshtv` from the job artifacts.
 
 GitHub Actions and GitLab CI run `ci/build-windows.ps1` on push. The script builds a Windows x64 client and creates a single-file installer using [cabxp64_installer](https://github.com/roosslan/cabxp64_installer) v1.0.0 and `installer/bitwise_sshtv.xsp`. Both platforms publish a job artifact. GitHub also publishes both the installer and an installer-free portable CAB under Releases on branch pushes. Builds from `trunk` are releases and builds from other branches are prereleases.
 
-The minor version is the base minor in `CMakeLists.txt` plus the platform's run number, and the patch is zero. With a base of 2.1.0, runs numbered 1 and 2 produce 2.2.0 and 2.3.0. A rerun keeps the same version. GitHub and GitLab have independent counters.
+The minor version is the base minor in `CMakeLists.txt` plus the platform's run number, and the patch is zero. With a base of 3.1.0, runs numbered 1 and 2 produce 3.2.0 and 3.3.0. A rerun keeps the same version. GitHub and GitLab have independent counters.
 
 GitHub uses `windows-2022` and GitLab.com uses `saas-windows-medium-amd64`. For a self-hosted GitLab Windows runner, update the tag in `.gitlab-ci.yml`. The runner needs Git, PowerShell 7, CMake, and Visual Studio 2022 with the C++ workload and Windows SDK.

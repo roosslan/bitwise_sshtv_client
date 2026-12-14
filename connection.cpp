@@ -91,12 +91,28 @@ bool authenticateSshKeyOrNone(ssh_session session)
            ssh_userauth_publickey_auto(session, nullptr, nullptr) == SSH_AUTH_SUCCESS;
 }
 
-bool supportsSshPassword(ssh_session session)
+bool isSshPasswordPrompt(std::string_view prompt)
 {
-    return ssh_userauth_list(session, nullptr) & (SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_INTERACTIVE);
+    const auto first = prompt.find_first_not_of(" \t");
+    if (first == prompt.npos)
+        return false;
+    const auto last = prompt.find_last_not_of(" \t:");
+    if (last == prompt.npos || last < first)
+        return false;
+    std::string label(prompt.substr(first, last - first + 1));
+    std::transform(label.begin(), label.end(), label.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    constexpr std::string_view prefix = "password for ";
+    constexpr std::string_view suffix = "'s password";
+    return label == "password" ||
+           (label.size() > prefix.size() && label.compare(0, prefix.size(), prefix) == 0 &&
+            label.find_first_of(" \t", prefix.size()) == label.npos) ||
+           (label.size() > suffix.size() &&
+            label.compare(label.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+            label.find_first_of(" \t") == label.size() - suffix.size() + 2);
 }
 
-int authenticateSshPassword(ssh_session session, const char *password)
+static int authenticateCachedPassword(ssh_session session, const char *password)
 {
     const int methods = ssh_userauth_list(session, nullptr);
     if (methods & SSH_AUTH_METHOD_PASSWORD)
@@ -114,24 +130,20 @@ int authenticateSshPassword(ssh_session session, const char *password)
             continue;
         char echo = 1;
         const char *prompt = count == 1 ? ssh_userauth_kbdint_getprompt(session, 0, &echo) : nullptr;
-        std::string label = prompt ? prompt : "";
-        label.erase(label.find_last_not_of(" \t") + 1);
-        std::transform(label.begin(), label.end(), label.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        if (answered || echo || (label != "password:" && label != "password"))
-            throw std::runtime_error("The server requires a keyboard-interactive challenge other than a password.");
+        if (answered || echo || !prompt || !isSshPasswordPrompt(prompt))
+            return SSH_AUTH_DENIED;
         if (ssh_userauth_kbdint_setanswer(session, 0, password) != SSH_OK)
             return SSH_AUTH_ERROR;
         answered = true;
     }
-    throw std::runtime_error("The server sent too many keyboard-interactive prompts.");
+    return SSH_AUTH_DENIED;
 }
 
 void authenticateCachedSsh(ssh_session session, const SshPassword *password)
 {
     if (authenticateSshKeyOrNone(session))
         return;
-    if (password && authenticateSshPassword(session, password->value) == SSH_AUTH_SUCCESS)
+    if (password && authenticateCachedPassword(session, password->value) == SSH_AUTH_SUCCESS)
         return;
     throw std::runtime_error("SSH authentication failed with the existing login. Sign in again.");
 }

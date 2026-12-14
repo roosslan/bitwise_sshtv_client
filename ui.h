@@ -22,6 +22,8 @@
 #define Uses_TLabel
 #define Uses_TListViewer
 #define Uses_TMenuBar
+#define Uses_TMenu
+#define Uses_TMenuBox
 #define Uses_TMenuItem
 #define Uses_TRect
 #define Uses_TScrollBar
@@ -64,6 +66,10 @@ constexpr ushort cmHostKey = 121;
 constexpr ushort cmEncryption = 122;
 constexpr ushort cmIntegrity = 123;
 constexpr ushort cmCompression = 124;
+constexpr ushort cmQueryFileTransfer = 151;
+constexpr ushort cmCancelFileTransfers = 152;
+constexpr ushort cmFileManagerOptions = 153;
+constexpr ushort cmSelectAllText = 154;
 constexpr ushort fileContext = 107;
 constexpr ushort forwardingContext = 109;
 constexpr ushort terminalContext = 108;
@@ -71,10 +77,12 @@ constexpr ushort terminalContext = 108;
 std::string displayText(std::string text);
 void logLine(const std::string &text);
 void showError(const std::string &text);
+void showTextViewer(const std::string &title, const std::string &text, size_t limit);
 bool confirm(const std::string &text);
 TWindow *createTerminal(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
                         const std::string &editPath = {});
 void reconnectTerminal(TWindow &window, std::shared_ptr<InteractiveConnection> connection);
+void addTerminalEditCommands(TView *view, TCommandSet &commands);
 using SftpDirectoryChanged = std::function<void(InteractiveConnection &, const SftpDirectories &)>;
 TWindow *createFileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
                            FileTransferMode mode, SftpDirectoryChanged onDirectoriesChanged);

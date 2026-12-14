@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(BitwiseSSHTV VERSION 2.1.0 LANGUAGES C CXX)
+project(BitwiseSSHTV VERSION 3.1.0 LANGUAGES C CXX)
 
 set(BITWISE_SSHTV_VERSION "" CACHE STRING "Override the executable version")
 if(BITWISE_SSHTV_VERSION STREQUAL "")
@@ -67,11 +67,16 @@ if(WIN32)
     configure_file(assets/sshtv-version.h.in sshtv-version.h @ONLY)
     target_sources(bitwise_sshtv PRIVATE assets/sshtv.rc)
     set_property(SOURCE assets/sshtv.rc APPEND PROPERTY OBJECT_DEPENDS
-                 "${CMAKE_CURRENT_SOURCE_DIR}/assets/ssh.ico")
+                 "${CMAKE_CURRENT_SOURCE_DIR}/assets/ssh.ico"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
     target_include_directories(bitwise_sshtv PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/assets" "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(bitwise_sshtv PRIVATE ws2_32 ole32 shell32 uuid)
 else()
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" SSHTV_LICENSE_TEXT)
+    configure_file(assets/sshtv-license.h.in sshtv-license.h @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS LICENSE)
+    target_include_directories(bitwise_sshtv PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
     target_link_libraries(bitwise_sshtv PRIVATE PkgConfig::GIO)

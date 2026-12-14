@@ -6,6 +6,7 @@
 #include <mutex>
 #include <utility>
 #include <string>
+#include <string_view>
 
 struct SessionDeleter {
     void operator()(ssh_session session) const;
@@ -34,8 +35,7 @@ struct SshPassword {
 };
 
 bool authenticateSshKeyOrNone(ssh_session session);
-bool supportsSshPassword(ssh_session session);
-int authenticateSshPassword(ssh_session session, const char *password);
+bool isSshPasswordPrompt(std::string_view prompt);
 void authenticateCachedSsh(ssh_session session, const SshPassword *password);
 
 inline const char *fileManagerTitle(FileTransferMode mode)

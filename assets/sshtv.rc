@@ -1,1 +1,34 @@
+#include <winver.h>
+#include "sshtv-version.h"
+
 1 ICON "ssh.ico"
+SSHTV_MIT_LICENSE RCDATA SSHTV_LICENSE_FILE
+
+1 VERSIONINFO
+ FILEVERSION SSHTV_VERSION_NUMBER
+ PRODUCTVERSION SSHTV_VERSION_NUMBER
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Rasa"
+            VALUE "FileDescription", "Bitwise SSHTV Client"
+            VALUE "FileVersion", SSHTV_VERSION_STRING
+            VALUE "InternalName", "bitwise_sshtv"
+            VALUE "LegalCopyright", "Rasa, www.sborka.dev"
+            VALUE "OriginalFilename", "bitwise_sshtv.exe"
+            VALUE "ProductName", "Bitwise SSHTV Client"
+            VALUE "ProductVersion", SSHTV_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

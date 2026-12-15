@@ -1,4 +1,6 @@
 #include "connection.h"
+#include <algorithm>
+#include <cctype>
 #include <stdexcept>
 #include <string_view>
 
@@ -74,7 +76,76 @@ void SessionDeleter::operator()(ssh_session session) const
 
 void sshFailure(ssh_session session, const char *context)
 {
-    throw std::runtime_error(std::string(context) + ": " + ssh_get_error(session));
+    const auto *detail = ssh_get_error(session);
+    throw std::runtime_error(detail && *detail ? std::string(context) + ": " + detail : context);
+}
+
+bool authenticateSshKeyOrNone(ssh_session session)
+{
+    const int result = ssh_userauth_none(session, nullptr);
+    if (result == SSH_AUTH_SUCCESS)
+        return true;
+    if (result == SSH_AUTH_ERROR)
+        sshFailure(session, "Could not begin SSH authentication");
+    return (ssh_userauth_list(session, nullptr) & SSH_AUTH_METHOD_PUBLICKEY) &&
+           ssh_userauth_publickey_auto(session, nullptr, nullptr) == SSH_AUTH_SUCCESS;
+}
+
+bool isSshPasswordPrompt(std::string_view prompt)
+{
+    const auto first = prompt.find_first_not_of(" \t");
+    if (first == prompt.npos)
+        return false;
+    const auto last = prompt.find_last_not_of(" \t:");
+    if (last == prompt.npos || last < first)
+        return false;
+    std::string label(prompt.substr(first, last - first + 1));
+    std::transform(label.begin(), label.end(), label.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    constexpr std::string_view prefix = "password for ";
+    constexpr std::string_view suffix = "'s password";
+    return label == "password" ||
+           (label.size() > prefix.size() && label.compare(0, prefix.size(), prefix) == 0 &&
+            label.find_first_of(" \t", prefix.size()) == label.npos) ||
+           (label.size() > suffix.size() &&
+            label.compare(label.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+            label.find_first_of(" \t") == label.size() - suffix.size() + 2);
+}
+
+static int authenticateCachedPassword(ssh_session session, const char *password)
+{
+    const int methods = ssh_userauth_list(session, nullptr);
+    if (methods & SSH_AUTH_METHOD_PASSWORD)
+        return ssh_userauth_password(session, nullptr, password);
+    if (!(methods & SSH_AUTH_METHOD_INTERACTIVE))
+        return SSH_AUTH_DENIED;
+
+    bool answered = false;
+    for (int round = 0; round < 8; ++round) {
+        const int result = ssh_userauth_kbdint(session, nullptr, nullptr);
+        if (result != SSH_AUTH_INFO)
+            return result;
+        const int count = ssh_userauth_kbdint_getnprompts(session);
+        if (count == 0)
+            continue;
+        char echo = 1;
+        const char *prompt = count == 1 ? ssh_userauth_kbdint_getprompt(session, 0, &echo) : nullptr;
+        if (answered || echo || !prompt || !isSshPasswordPrompt(prompt))
+            return SSH_AUTH_DENIED;
+        if (ssh_userauth_kbdint_setanswer(session, 0, password) != SSH_OK)
+            return SSH_AUTH_ERROR;
+        answered = true;
+    }
+    return SSH_AUTH_DENIED;
+}
+
+void authenticateCachedSsh(ssh_session session, const SshPassword *password)
+{
+    if (authenticateSshKeyOrNone(session))
+        return;
+    if (password && authenticateCachedPassword(session, password->value) == SSH_AUTH_SUCCESS)
+        return;
+    throw std::runtime_error("SSH authentication failed with the existing login. Sign in again.");
 }
 
 Session connectTo(const Profile &profile)

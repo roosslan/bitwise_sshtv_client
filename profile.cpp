@@ -90,6 +90,20 @@ Profile loadProfile(const std::filesystem::path &path)
         throw std::runtime_error("The algorithms section must be a TOML table.");
     }
 
+    if (const auto *colors = doc["colors"].as_table()) {
+        for (size_t i = 0; i < paletteFields.size(); ++i) {
+            const auto entry = (*colors)[paletteFields[i].name];
+            if (!entry)
+                continue;
+            const auto color = entry.value<int64_t>();
+            if (!color || *color < 0 || *color > 255)
+                throw std::runtime_error("A profile color must be a palette attribute from 0 to 255.");
+            profile.colors[i] = static_cast<unsigned char>(*color);
+        }
+    } else if (doc.contains("colors")) {
+        throw std::runtime_error("The colors section must be a TOML table.");
+    }
+
     if (const auto *rules = doc["forwardings"].as_array()) {
         for (const auto &rule : *rules) {
             const auto *table = rule.as_table();
@@ -113,6 +127,8 @@ Profile loadProfile(const std::filesystem::path &path)
 
     profile.sftp.local = doc["sftp"]["local_directory"].value_or("");
     profile.sftp.remote = doc["sftp"]["remote_directory"].value_or("");
+    profile.sftpStart.local = doc["sftp"]["local_start_directory"].value_or("");
+    profile.sftpStart.remote = doc["sftp"]["remote_start_directory"].value_or("");
     validate(profile);
     return profile;
 }
@@ -128,6 +144,55 @@ void setSftpDirectories(toml::table &doc, const SftpDirectories &directories)
         throw std::runtime_error("The SFTP section must be a TOML table.");
     sftp->insert_or_assign("local_directory", directories.local);
     sftp->insert_or_assign("remote_directory", directories.remote);
+}
+
+void setProfileOptions(toml::table &doc, const Profile &profile)
+{
+    if (!profile.sftpStart.local.empty() || !profile.sftpStart.remote.empty()) {
+        if (!doc.contains("sftp"))
+            doc.insert("sftp", toml::table{});
+    }
+    if (auto *sftp = doc["sftp"].as_table()) {
+        const auto update = [sftp](const char *key, const std::string &path) {
+            if (path.empty())
+                sftp->erase(key);
+            else
+                sftp->insert_or_assign(key, path);
+        };
+        update("local_start_directory", profile.sftpStart.local);
+        update("remote_start_directory", profile.sftpStart.remote);
+    }
+
+    toml::table algorithms;
+    if (const auto *saved = doc["algorithms"].as_table())
+        algorithms = *saved;
+    for (size_t i = 0; i < algorithmFields.size(); ++i) {
+        toml::array list;
+        for (const auto &name : profile.algorithms[i])
+            list.push_back(name);
+        if (list.empty())
+            algorithms.erase(algorithmFields[i]);
+        else
+            algorithms.insert_or_assign(algorithmFields[i], std::move(list));
+    }
+    if (algorithms.empty())
+        doc.erase("algorithms");
+    else
+        doc.insert_or_assign("algorithms", std::move(algorithms));
+
+    toml::table colors;
+    if (const auto *saved = doc["colors"].as_table())
+        colors = *saved;
+    for (size_t i = 0; i < paletteFields.size(); ++i) {
+        if (profile.colors[i])
+            colors.insert_or_assign(paletteFields[i].name, static_cast<int>(*profile.colors[i]));
+        else
+            colors.erase(paletteFields[i].name);
+    }
+    if (colors.empty())
+        doc.erase("colors");
+    else
+        doc.insert_or_assign("colors", std::move(colors));
 }
 
 void writeProfileDocument(const std::filesystem::path &path, const toml::table &doc)
@@ -161,16 +226,7 @@ void saveProfile(const std::filesystem::path &path, const Profile &profile)
     validate(profile);
     toml::table doc{{"host", profile.host}, {"user", profile.user},
                     {"identity", profile.identity}, {"port", profile.port}};
-    toml::table algorithms;
-    for (size_t group = 0; group < algorithmFields.size(); ++group) {
-        toml::array list;
-        for (const auto &name : profile.algorithms[group])
-            list.push_back(name);
-        if (!list.empty())
-            algorithms.insert(algorithmFields[group], std::move(list));
-    }
-    if (!algorithms.empty())
-        doc.insert("algorithms", std::move(algorithms));
+    setProfileOptions(doc, profile);
 
     toml::array rules;
     for (const auto &rule : profile.tunnels) {
@@ -204,5 +260,20 @@ void saveSftpDirectories(const std::filesystem::path &path, const Profile &profi
         doc["port"].value_or<int64_t>(0) != profile.port)
         throw std::runtime_error("The profile now belongs to a different SSH server.");
     setSftpDirectories(doc, profile.sftp);
+    writeProfileDocument(path, doc);
+}
+
+void saveProfileOptions(const std::filesystem::path &path, const Profile &profile)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("Cannot open the profile for an Options update.");
+    auto doc = toml::parse(input);
+    input.close();
+    if (doc["host"].value_or(std::string{}) != profile.host ||
+        doc["user"].value_or(std::string{}) != profile.user ||
+        doc["port"].value_or<int64_t>(0) != profile.port)
+        throw std::runtime_error("The profile now belongs to a different SSH server.");
+    setProfileOptions(doc, profile);
     writeProfileDocument(path, doc);
 }

@@ -15,10 +15,81 @@
 #include <stdexcept>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include "sshtv-license.h"
+#endif
+
 namespace {
+
+#ifdef _WIN32
+class ConsoleGreen {
+public:
+    ConsoleGreen()
+    {
+        output = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        CONSOLE_SCREEN_BUFFER_INFOEX info{};
+        info.cbSize = sizeof(info);
+        if (output == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfoEx(output, &info))
+            return;
+        green = info.ColorTable[greenIndex];
+        brightGreen = info.ColorTable[brightGreenIndex];
+        changed = setColors(info, RGB(0, 255, 0), RGB(0, 255, 0));
+    }
+
+    ~ConsoleGreen()
+    {
+        CONSOLE_SCREEN_BUFFER_INFOEX info{};
+        info.cbSize = sizeof(info);
+        if (changed && GetConsoleScreenBufferInfoEx(output, &info))
+            setColors(info, green, brightGreen);
+        if (output != INVALID_HANDLE_VALUE)
+            CloseHandle(output);
+    }
+
+private:
+    static constexpr int greenIndex = FOREGROUND_GREEN;
+    static constexpr int brightGreenIndex = FOREGROUND_GREEN | FOREGROUND_INTENSITY;
+    HANDLE output = INVALID_HANDLE_VALUE;
+    COLORREF green = 0;
+    COLORREF brightGreen = 0;
+    bool changed = false;
+
+    bool setColors(CONSOLE_SCREEN_BUFFER_INFOEX info, COLORREF normal, COLORREF bright)
+    {
+        info.ColorTable[greenIndex] = normal;
+        info.ColorTable[brightGreenIndex] = bright;
+        // GetConsoleScreenBufferInfoEx returns inclusive window coordinates.
+        ++info.srWindow.Right;
+        ++info.srWindow.Bottom;
+        return SetConsoleScreenBufferInfoEx(output, &info) != 0;
+    }
+};
+#endif
 
 std::deque<std::string> activity;
 size_t logVersion = 0;
+
+void translateInputClipboardKey(TInputLine &input, TEvent &event)
+{
+    if (event.what != evKeyDown)
+        return;
+    const auto key = event.keyDown.keyCode;
+    if (key != kbCtrlIns && key != kbShiftIns)
+        return;
+    if (key == kbCtrlIns && input.selStart == input.selEnd) {
+        input.clearEvent(event);
+        return;
+    }
+    event.what = evCommand;
+    event.message.command = key == kbCtrlIns ? cmCopy : cmPaste;
+    event.message.infoPtr = nullptr;
+}
 
 class ParentFirstFiles : public TFileCollection {
 public:
@@ -44,9 +115,19 @@ private:
 
 class ProfileBrowser : public TFileDialog {
 public:
-    ProfileBrowser() : TWindowInit(initFrame),
+    explicit ProfileBrowser(const std::filesystem::path &initial = {}) : TWindowInit(initFrame),
         TFileDialog("*.toml", "Choose TOML profile path", "~F~ile name", fdOKButton, 1)
     {
+        if (!initial.empty()) {
+            std::error_code error;
+            const auto directory = std::filesystem::absolute(initial, error).parent_path();
+            auto pattern = (directory / "*.toml").make_preferred().u8string();
+            if (!error && std::filesystem::is_directory(directory, error) &&
+                pattern.size() < MAXPATH && pattern.size() <= static_cast<size_t>(fileName->maxLen)) {
+                fileName->setData(pattern.data());
+                valid(cmFileInit);
+            }
+        }
         putParentFirst();
     }
 
@@ -60,6 +141,8 @@ public:
 
     void handleEvent(TEvent &event) override
     {
+        if (current == fileName)
+            translateInputClipboardKey(*fileName, event);
         if (event.what == evKeyDown && event.keyDown.keyCode == kbBack && current == fileList) {
             clearEvent(event);
             if (hasParent()) {
@@ -114,6 +197,162 @@ std::filesystem::path lastProfileState()
     return directory.empty() ? fs::path{} : directory / "bitwise-sshtv" / "last-profile";
 }
 
+void writeStateFile(const std::filesystem::path &state, std::string_view content)
+{
+    namespace fs = std::filesystem;
+    const auto folder = state.parent_path();
+    fs::create_directories(folder);
+    auto staging = folder / ".state-write";
+    for (unsigned index = 1; !fs::create_directory(staging); ++index)
+        staging = folder / (".state-write-" + std::to_string(index));
+    const auto temporary = staging / "path";
+    std::error_code ignored;
+    try {
+        std::ofstream output(temporary, std::ios::binary);
+        output.write(content.data(), static_cast<std::streamsize>(content.size()));
+        output.close();
+        if (!output)
+            throw std::runtime_error("Could not write the settings file.");
+        fs::rename(temporary, state);
+    } catch (...) {
+        fs::remove(temporary, ignored);
+        fs::remove(staging, ignored);
+        throw;
+    }
+    fs::remove(staging, ignored);
+}
+
+#ifdef _WIN32
+bool hasClassicConsole()
+{
+    const HWND window = GetConsoleWindow();
+    return window && IsWindowVisible(window);
+}
+
+void restoreConsoleSize()
+{
+    const auto state = lastProfileState();
+    if (state.empty() || !hasClassicConsole())
+        return;
+
+    std::ifstream input(state.parent_path() / "console-size");
+    int columns, rows;
+    if (!(input >> columns >> rows) || columns <= 0 || rows <= 0)
+        return;
+
+    const HANDLE output = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                      OPEN_EXISTING, 0, nullptr);
+    if (output == INVALID_HANDLE_VALUE)
+        return;
+
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    const COORD limit = GetLargestConsoleWindowSize(output);
+    if (limit.X > 0 && limit.Y > 0 && GetConsoleScreenBufferInfo(output, &info)) {
+        const auto width = static_cast<SHORT>(std::min<int>(columns, limit.X));
+        const auto height = static_cast<SHORT>(std::min<int>(rows, limit.Y));
+        const COORD buffer{std::max(info.dwSize.X, width), std::max(info.dwSize.Y, height)};
+        if ((buffer.X == info.dwSize.X && buffer.Y == info.dwSize.Y) ||
+            SetConsoleScreenBufferSize(output, buffer)) {
+            const auto left = std::min<int>(info.srWindow.Left, buffer.X - width);
+            const auto top = std::min<int>(info.srWindow.Top, buffer.Y - height);
+            const SMALL_RECT window{static_cast<SHORT>(left), static_cast<SHORT>(top),
+                                    static_cast<SHORT>(left + width - 1),
+                                    static_cast<SHORT>(top + height - 1)};
+            SetConsoleWindowInfo(output, TRUE, &window);
+        }
+    }
+    CloseHandle(output);
+}
+
+void rememberConsoleSize(TPoint size)
+{
+    if (size.x <= 0 || size.y <= 0 || !hasClassicConsole())
+        return;
+    try {
+        const auto state = lastProfileState();
+        if (!state.empty())
+            writeStateFile(state.parent_path() / "console-size",
+                           std::to_string(size.x) + " " + std::to_string(size.y) + "\n");
+    } catch (const std::exception &) {
+        // A settings write failure should not interrupt the console session.
+    }
+}
+#endif
+
+constexpr size_t profileHistoryLimit = 16;
+constexpr ushort cmProfileHistory = 149;
+
+class ProfileHistoryList : public TListViewer {
+public:
+    ProfileHistoryList(TRect bounds, TScrollBar *scroll, const std::vector<std::string> &paths) :
+        TListViewer(bounds, 1, nullptr, scroll), paths(paths)
+    {
+        setRange(static_cast<short>(paths.size()));
+    }
+
+    void getText(char *dest, short item, short maxLen) override
+    {
+        const auto &path = paths.at(item);
+        const auto limit = static_cast<size_t>(maxLen);
+        auto label = displayText(path);
+        if (label.size() > limit && limit > 3) {
+            auto start = label.size() - (limit - 3);
+            while (start < label.size() && (static_cast<unsigned char>(label[start]) & 0xc0) == 0x80)
+                ++start;
+            label = "..." + label.substr(start);
+        }
+        std::snprintf(dest, limit + 1, "%s", label.c_str());
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        if (event.what == evMouseDown && (event.mouse.buttons & mbLeftButton)) {
+            const int item = topItem + makeLocal(event.mouse.where).y;
+            if (item >= 0 && item < range) {
+                focusItem(static_cast<short>(item));
+                selectItem(static_cast<short>(item));
+                clearEvent(event);
+                return;
+            }
+        }
+        TListViewer::handleEvent(event);
+    }
+
+private:
+    const std::vector<std::string> &paths;
+};
+
+class ProfileHistoryPopup : public TDialog {
+public:
+    ProfileHistoryPopup(TRect bounds, const std::vector<std::string> &paths) :
+        TWindowInit(initFrame), TDialog(bounds, "Recent TOML profiles")
+    {
+        auto *scroll = new TScrollBar(TRect(size.x - 2, 1, size.x - 1, size.y - 1));
+        insert(scroll);
+        list = new ProfileHistoryList(TRect(1, 1, size.x - 2, size.y - 1), scroll, paths);
+        insert(list);
+        list->select();
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        if ((event.what == evKeyDown && event.keyDown.keyCode == kbEnter) ||
+            (event.what == evBroadcast && event.message.command == cmListItemSelected &&
+             event.message.infoPtr == list)) {
+            endModal(cmOK);
+            clearEvent(event);
+            return;
+        }
+        TDialog::handleEvent(event);
+    }
+
+    int selection() const { return list->focused; }
+
+private:
+    ProfileHistoryList *list = nullptr;
+};
+
 class LogView : public TListViewer {
 public:
     explicit LogView(TRect bounds, TScrollBar *bar) : TListViewer(bounds, 1, nullptr, bar)
@@ -150,9 +389,47 @@ private:
     }
 };
 
-class PasswordLine : public TInputLine {
+class ClipboardLine : public TInputLine {
 public:
     using TInputLine::TInputLine;
+
+    void handleEvent(TEvent &event) override
+    {
+        translateInputClipboardKey(*this, event);
+        TInputLine::handleEvent(event);
+    }
+};
+
+class ProfilePathLine : public ClipboardLine {
+public:
+    using ClipboardLine::ClipboardLine;
+
+    void draw() override
+    {
+        ClipboardLine::draw();
+        TDrawBuffer arrow;
+        arrow.moveStr(0, "▾", getColor(4), 1);
+        writeLine(size.x - 1, 0, 1, 1, arrow);
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        const bool openWithKey = event.what == evKeyDown &&
+            (event.keyDown.keyCode == kbDown || event.keyDown.keyCode == kbAltDown);
+        const bool openWithMouse = event.what == evMouseDown &&
+            (event.mouse.buttons & mbLeftButton) && makeLocal(event.mouse.where).x == size.x - 1;
+        if (openWithKey || openWithMouse) {
+            clearEvent(event);
+            message(owner, evCommand, cmProfileHistory, nullptr);
+            return;
+        }
+        ClipboardLine::handleEvent(event);
+    }
+};
+
+class PasswordLine : public ClipboardLine {
+public:
+    using ClipboardLine::ClipboardLine;
 
     void draw() override
     {
@@ -175,7 +452,7 @@ public:
             clearEvent(event);
             return;
         }
-        TInputLine::handleEvent(event);
+        ClipboardLine::handleEvent(event);
     }
 
     ~PasswordLine() override { std::fill_n(data, maxLen + 1, '\0'); }
@@ -186,13 +463,14 @@ public:
 TInputLine *addField(TDialog &dialog, int row, const char *label, int limit,
                      const std::string &initial, bool password)
 {
-    const TRect bounds(16, row, dialog.size.x - 3, row + 1);
-    auto *input = password ? new PasswordLine(bounds, limit + 1) : new TInputLine(bounds, limit + 1);
+    const TRect bounds(label ? 16 : 3, row, dialog.size.x - 3, row + 1);
+    auto *input = password ? new PasswordLine(bounds, limit + 1) : new ClipboardLine(bounds, limit + 1);
     std::string padded(static_cast<size_t>(limit) + 1, '\0');
     initial.copy(padded.data(), limit);
     input->setData(padded.data());
     dialog.insert(input);
-    dialog.insert(new TLabel(TRect(2, row, 15, row + 1), label, input));
+    if (label)
+        dialog.insert(new TLabel(TRect(2, row, 15, row + 1), label, input));
     return input;
 }
 
@@ -214,11 +492,99 @@ Dialog makeDialog(int width, int height, const char *title)
 
 namespace {
 
-enum class ConnectionMode { terminal, forwarding, reconnect };
+TMenuItem &editMenuItems()
+{
+    return *new TMenuItem("~C~opy", cmCopy, kbCtrlIns, hcNoContext, "Ctrl+Ins")
+        + *new TMenuItem("Cu~t~", cmCut, kbShiftDel, hcNoContext, "Shift+Del")
+        + *new TMenuItem("~P~aste", cmPaste, kbShiftIns, hcNoContext, "Shift+Ins")
+        + *new TMenuItem("Select ~A~ll", cmSelectAllText, kbCtrlA, hcNoContext, "Ctrl+A");
+}
+
+class ProfileMenuBar : public TMenuBar {
+public:
+    ProfileMenuBar(const TRect &bounds, TSubMenu &menu, TMenuItem &edit, TMenuItem &last) :
+        TMenuBar(bounds, menu), edit(&edit), last(&last) {}
+
+    bool opensEditMenu(const TEvent &event)
+    {
+        if (event.what == evMouseDown && (event.mouse.buttons & mbLeftButton))
+            return getItemRect(edit).contains(makeLocal(event.mouse.where));
+        return event.what == evKeyDown &&
+            TKey(event.keyDown.keyCode, event.keyDown.controlKeyState) == kbAltE;
+    }
+
+    ushort editShortcut(const TEvent &event) const
+    {
+        if (event.what != evKeyDown || (event.keyDown.controlKeyState & kbPaste))
+            return 0;
+        const TKey key(event.keyDown.keyCode, event.keyDown.controlKeyState);
+        for (auto *item = edit->subMenu->items; item; item = item->next)
+            if (key == item->keyCode && commandEnabled(item->command))
+                return item->command;
+        return 0;
+    }
+
+    ushort executeDialogEditMenu()
+    {
+        const auto bounds = getItemRect(edit);
+        TMenu menu(editMenuItems());
+        TMenuBox popup(TRect(bounds.a.x + origin.x - 1, bounds.b.y + origin.y,
+                             owner->size.x, owner->size.y), &menu, nullptr);
+        // Keep the modal dialog and its input selection focused while the menu is open.
+        owner->insert(&popup);
+        const ushort command = popup.execute();
+        owner->remove(&popup);
+        return command;
+    }
+
+    void setProfile(const std::filesystem::path &path)
+    {
+        profileName = displayText(path.filename().u8string());
+        drawView();
+    }
+
+    void draw() override
+    {
+        TMenuBar::draw();
+        const int x = getItemRect(last).b.x + 2;
+        if (profileName.empty() || x >= size.x)
+            return;
+        TDrawBuffer line;
+        line.moveChar(0, ' ', getColor(1), size.x - x);
+        line.moveStr(0, profileName, getColor(1), size.x - x);
+        writeLine(x, 0, size.x - x, 1, line);
+    }
+
+private:
+    TMenuItem *edit;
+    TMenuItem *last;
+    std::string profileName;
+};
+
+enum class ConnectionMode { terminal, forwarding, reconnect, additional };
+
+void showLicense()
+{
+#ifdef _WIN32
+    const HMODULE module = GetModuleHandleW(nullptr);
+    const HRSRC resource = FindResourceW(module, L"SSHTV_MIT_LICENSE", MAKEINTRESOURCEW(10));
+    if (!resource)
+        throw std::runtime_error("The embedded MIT License resource is missing.");
+    const HGLOBAL data = LoadResource(module, resource);
+    const auto *bytes = data ? static_cast<const char *>(LockResource(data)) : nullptr;
+    const auto length = SizeofResource(module, resource);
+    if (!bytes || length == 0)
+        throw std::runtime_error("Could not read the embedded MIT License.");
+    const std::string text(bytes, length);
+#else
+    const std::string text(sshtvLicenseText);
+#endif
+    showTextViewer("MIT License", text, text.size());
+}
 
 class ClientApplication : public TApplication {
 public:
-    ClientApplication() : TProgInit(initStatus, initMenu, initDeskTop)
+    ClientApplication() : TProgInit(initStatus, initMenu, initDeskTop), defaultPalette(getPalette())
     {
         setTimer(30, 30);
         disableCommand(cmSftp);
@@ -227,13 +593,73 @@ public:
         disableCommand(cmReconnect);
         logLine("Bitwise SSHTV Client started");
         restoreLastProfile();
+        if (!restoreNamedProfile)
+            applyStartupColorDefaults();
+        restoreProfilePaths();
+        applyProfileColors();
+        updateProfileName();
+        TEvent startup{};
+        startup.what = evCommand;
+        startup.message.command = cmSsh;
+        putEvent(startup);
+    }
+
+    void getEvent(TEvent &event) override
+    {
+#ifdef _WIN32
+        const auto previous = size;
+#endif
+        TApplication::getEvent(event);
+#ifdef _WIN32
+        if (previous != size)
+            rememberConsoleSize(size);
+#endif
+        if (dialogEditOpen || (menuBar->state & sfModal))
+            return;
+
+        TView *focused = deskTop->current;
+        while (auto *group = dynamic_cast<TGroup *>(focused))
+            focused = group->current;
+        auto *input = dynamic_cast<TInputLine *>(focused);
+        updateEditCommands(focused, input);
+
+        auto &menu = static_cast<ProfileMenuBar &>(*menuBar);
+        ushort editCommand = menu.editShortcut(event);
+        if (input && (deskTop->current->state & sfModal) && menu.opensEditMenu(event)) {
+            dialogEditOpen = true;
+            editCommand = menu.executeDialogEditMenu();
+            dialogEditOpen = false;
+            clearEvent(event);
+        }
+        if (editCommand) {
+            event.what = evCommand;
+            event.message.command = editCommand;
+            event.message.infoPtr = nullptr;
+        }
+        if (input && event.what == evCommand && event.message.command == cmSelectAllText) {
+            input->selectAll(True);
+            clearEvent(event);
+        }
     }
 
     void handleEvent(TEvent &event) override
     {
+        if (event.what == evCommand && event.message.command == cmQuit &&
+            message(deskTop, evBroadcast, cmQueryFileTransfer, nullptr)) {
+            if (!confirm("A file transfer is in progress. Stop the transfer and exit?")) {
+                clearEvent(event);
+                return;
+            }
+            message(deskTop, evBroadcast, cmCancelFileTransfers, nullptr);
+        }
         TApplication::handleEvent(event);
         if (event.what == evBroadcast && event.message.command == cmTimerExpired) {
             finishConnection();
+            for (const auto &item : connections) {
+                if (auto connection = item.lock(); connection && connection->shellExited &&
+                    connection->terminal)
+                    connection->terminal->close();
+            }
             updateSftpCommand();
             return;
         }
@@ -243,7 +669,7 @@ public:
         try {
             switch (event.message.command) {
                 case cmReconnect: startReconnect(); break;
-                case cmSsh: startConnection(ConnectionMode::terminal); break;
+                case cmSsh: openSshTerminal(); break;
                 case cmSftp: openFileManager(FileTransferMode::sftp); break;
                 case cmScp: openFileManager(FileTransferMode::scp); break;
                 case cmFish: openFileManager(FileTransferMode::fish); break;
@@ -253,16 +679,28 @@ public:
                 case cmEditForwardings: applyForwardings(); break;
                 case cmKeyExchange: case cmHostKey: case cmEncryption: case cmIntegrity: case cmCompression: {
                     const auto group = event.message.command - cmKeyExchange;
+                    const auto previous = profile.algorithms[group];
                     editAlgorithms(static_cast<AlgorithmGroup>(group), profile.algorithms[group]);
+                    if (profile.algorithms[group] != previous)
+                        persistOptions();
                     break;
                 }
                 case cmLog: showLog(); break;
                 case cmColors: colors(); break;
-                case cmAbout:
-                    messageBox("Bitwise SSHTV Client " BITWISE_SSHTV_VERSION
-                               "\nTurbo Vision, libssh and libvterm\n(c) Rasa, www.sborka.dev",
-                               mfInformation | mfOKButton);
+                case cmFileManagerOptions: editFileManagerOptions(); break;
+                case cmLicense: showLicense(); break;
+                case cmAbout: {
+                    auto dialog = makeDialog(55, 9, "About");
+                    dialog->insert(new TStaticText(TRect(3, 2, 52, 5),
+                        "Bitwise SSHTV Client " BITWISE_SSHTV_VERSION
+                        "\nmagiblot's Turbo Vision port, libssh, libvterm"
+                        "\n(c) Rasa, www.sborka.dev, 2023 - 2026"));
+                    auto *ok = new TButton(TRect(22, 6, 33, 8), "OK", cmOK, bfDefault);
+                    dialog->insert(ok);
+                    ok->select();
+                    deskTop->execView(dialog.get());
                     break;
+                }
                 default: return;
             }
         } catch (const std::exception &error) {
@@ -272,15 +710,46 @@ public:
     }
 
 private:
+    bool dialogEditOpen = false;
+
+    void updateEditCommands(TView *focused, const TInputLine *input)
+    {
+        TCommandSet commands;
+        getCommands(commands);
+        const auto before = commands;
+        commands -= cmCopy;
+        commands -= cmCut;
+        commands -= cmPaste;
+        commands -= cmSelectAllText;
+        if (input) {
+            commands += cmPaste;
+            commands += cmSelectAllText;
+            if (input->selStart < input->selEnd && !dynamic_cast<const PasswordLine *>(input)) {
+                commands += cmCopy;
+                commands += cmCut;
+            }
+        } else {
+            addTerminalEditCommands(focused, commands);
+        }
+        if (commands != before) {
+            setCommands(commands);
+            message(menuBar, evBroadcast, cmCommandSetChanged, nullptr);
+        }
+    }
+
+    TPalette defaultPalette;
     Profile profile;
     Profile pendingProfile;
     std::filesystem::path pendingProfilePath;
     std::vector<std::weak_ptr<InteractiveConnection>> connections;
     std::future<Session> pending;
     std::weak_ptr<InteractiveConnection> reconnectTarget;
+    std::shared_ptr<const SshPassword> pendingPassword;
     ConnectionMode pendingMode = ConnectionMode::terminal;
     std::vector<ForwardRule> pendingRules;
     std::filesystem::path profilePath;
+    std::filesystem::path lastLoadedProfilePath;
+    std::vector<std::string> profilePaths;
     bool restoreNamedProfile = false;
     bool completing = false;
 
@@ -289,7 +758,7 @@ private:
         rect.b.y = rect.a.y + 1;
         auto &session = *new TSubMenu("~S~ession", kbAltS)
             + *new TMenuItem("~S~SH terminal", cmSsh, kbNoKey, hcNoContext, "F2")
-            + *new TMenuItem("~R~econnect SSH", cmReconnect, kbNoKey, hcNoContext, "Ctrl-F9")
+            + *new TMenuItem("~R~econnect SSH", cmReconnect, kbNoKey, hcNoContext, "F1")
             + *new TMenuItem("SF~T~P file manager", cmSftp, kbNoKey)
             + *new TMenuItem("S~C~P file manager", cmScp, kbNoKey)
             + *new TMenuItem("S~h~ell link file manager", cmFish, kbNoKey)
@@ -299,11 +768,13 @@ private:
             + *new TMenuItem("Save profile ~a~s...", cmSaveProfileAs, kbShiftF6, hcNoContext, "Shift-F6")
             + newLine()
             + *new TMenuItem("Edit port ~f~orwardings", cmEditForwardings, kbNoKey)
-            + *new TMenuItem("Show lo~g~", cmLog, kbNoKey, hcNoContext, "F8")
+            + *new TMenuItem("Show lo~g~", cmLog, kbNoKey, hcNoContext, "F9")
             + newLine()
             + *new TMenuItem("E~x~it", cmQuit, kbAltX, hcNoContext, "Alt-X");
+        auto &edit = *new TSubMenu("~E~dit", kbAltE) + editMenuItems();
         auto &options = *new TSubMenu("~O~ptions", kbAltO)
             + *new TMenuItem("~C~olors", cmColors, kbNoKey)
+            + *new TMenuItem("~F~ile manager...", cmFileManagerOptions, kbNoKey)
             + newLine()
             + *new TMenuItem("~K~ey exchange", cmKeyExchange, kbNoKey)
             + *new TMenuItem("~H~ost key", cmHostKey, kbNoKey)
@@ -311,8 +782,9 @@ private:
             + *new TMenuItem("~D~ata integrity", cmIntegrity, kbNoKey)
             + *new TMenuItem("Co~m~pression", cmCompression, kbNoKey);
         auto &help = *new TSubMenu("~H~elp", kbAltH)
-            + *new TMenuItem("~A~bout", cmAbout, kbNoKey);
-        return new TMenuBar(rect, session + options + help);
+            + *new TMenuItem("~L~icense...", cmLicense, kbNoKey)
+            + *new TMenuItem("~A~bout...", cmAbout, kbNoKey);
+        return new ProfileMenuBar(rect, session + edit + options + help, edit, help);
     }
 
     static TStatusLine *initStatus(TRect rect)
@@ -323,11 +795,12 @@ private:
             + *new TStatusItem("~F3~ SFTP", kbF3, cmSftp)
             + *new TStatusItem("~F4~ Load", kbF4, cmLoadProfile)
             + *new TStatusItem("~F6~ Save", kbF6, cmSaveProfile)
-            + *new TStatusItem("~F8~ Log", kbF8, cmLog)
+            + *new TStatusItem("~F9~ Log", kbF9, cmLog)
             + *new TStatusItem("~F10~ Menu", kbF10, cmMenu)
             + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit)
             + *new TStatusItem(nullptr, kbAltF3, cmClose);
         auto &fileKeys = *new TStatusDef(fileContext, fileContext)
+            + *new TStatusItem("~F2~ SSH", kbF2, cmSsh)
             + *new TStatusItem("~Ins~ Mark", kbIns, cmMarkFile)
             + *new TStatusItem("~F3~ View", kbF3, cmViewFile)
             + *new TStatusItem("~F4~ Edit", kbF4, cmEditFile)
@@ -335,14 +808,16 @@ private:
             + *new TStatusItem("~F6~ Move", kbF6, cmMoveFile)
             + *new TStatusItem("~F7~ Mkdir", kbF7, cmMakeDirectory)
             + *new TStatusItem("~F8~ Del", kbF8, cmRecycle)
+            + *new TStatusItem("~F9~ Log", kbF9, cmLog)
             + *new TStatusItem("~F10~ Close", kbF10, cmCloseFileManager)
             + *new TStatusItem(nullptr, kbAltF3, cmClose)
             + *new TStatusItem(nullptr, kbAltF10, cmMenu)
+            + *new TStatusItem(nullptr, kbAltX, cmQuit)
             + *new TStatusItem(nullptr, kbCtrlF7, cmChangeFolder);
         auto &terminalKeys = *new TStatusDef(terminalContext, terminalContext)
             + *new TStatusItem("~F2~ SFTP", kbF2, cmSftp)
-            + *new TStatusItem("~Ctrl-F9~ Reconnect", kbCtrlF9, cmReconnect)
-            + *new TStatusItem("~Ctrl-F8~ Log", kbCtrlF8, cmLog)
+            + *new TStatusItem("~F1~ Reconnect", kbF1, cmReconnect)
+            + *new TStatusItem("~F9~ Log", kbF9, cmLog)
             + *new TStatusItem("~Alt-F10~ Menu", kbAltF10, cmMenu)
             + *new TStatusItem("~Alt-F3~ Close", kbAltF3, cmClose)
             + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit);
@@ -403,9 +878,11 @@ private:
 
             void handleEvent(TEvent &event) override
             {
-                if (event.what == evCommand && event.message.command == browseCommand()) {
+                if (event.what == evCommand &&
+                    (event.message.command == browseCommand() || event.message.command == cmProfileHistory)) {
+                    const auto command = event.message.command;
                     clearEvent(event);
-                    endModal(browseCommand());
+                    endModal(command);
                     return;
                 }
                 TDialog::handleEvent(event);
@@ -414,17 +891,27 @@ private:
 
         auto *pathDialog = new ProfilePathDialog(save ? "Save TOML profile as" : "Load TOML profile");
         const Dialog dialog(pathDialog);
-        auto *file = addField(*dialog, 2, "~F~ile path", 1023,
-                              save ? profilePath.u8string() : std::string{});
-        if (save)
-            dialog->insert(new TButton(TRect(3, 5, 17, 7), "~B~rowse...",
-                                       pathDialog->browseCommand(), bfNormal));
+        auto *file = new ProfilePathLine(TRect(16, 2, dialog->size.x - 3, 3), 1024);
+        char initial[1024]{};
+        (save ? profilePath : lastLoadedProfilePath).u8string().copy(initial, sizeof(initial) - 1);
+        file->setData(initial);
+        dialog->insert(file);
+        dialog->insert(new TLabel(TRect(2, 2, 15, 3), "~F~ile path", file));
+        dialog->insert(new TButton(TRect(3, 5, 17, 7), "~B~rowse...",
+                                   pathDialog->browseCommand(), bfNormal));
         addButtons(*dialog, save ? "Save" : "Load");
         file->select();
         while (true) {
             const auto command = deskTop->execView(dialog.get());
+            if (command == cmProfileHistory) {
+                if (!profilePaths.empty())
+                    chooseProfilePath(*file);
+                file->select();
+                continue;
+            }
             if (command == pathDialog->browseCommand()) {
-                auto *picker = new ProfileBrowser();
+                auto *picker = new ProfileBrowser(save ? std::filesystem::path{} :
+                                                   std::filesystem::u8path(file->data));
                 const Dialog pickerOwner(picker);
                 const auto pickedCommand = deskTop->execView(picker);
                 if (pickedCommand == cmFileOpen || pickedCommand == cmOK) {
@@ -453,11 +940,15 @@ private:
                 } else {
                     profile = loadProfile(path);
                     profilePath = path;
+                    lastLoadedProfilePath = path;
                     restoreNamedProfile = true;
+                    applyProfileColors();
+                    updateProfileName();
                     rememberLastProfile();
+                    rememberLoadedProfile();
+                    addProfilePath(path);
                     logLine("Loaded profile for " + profile.host);
-                    messageBox(("Loaded profile for " + profile.host + ".").c_str(),
-                               mfInformation | mfOKButton);
+                    startConnection(ConnectionMode::terminal);
                 }
                 return;
             } catch (const std::exception &error) {
@@ -472,6 +963,10 @@ private:
             const auto state = lastProfileState();
             if (state.empty())
                 return;
+            std::ifstream loaded(state.parent_path() / "last-loaded-profile", std::ios::binary);
+            const std::string previous{std::istreambuf_iterator<char>(loaded), {}};
+            if (!previous.empty())
+                lastLoadedProfilePath = std::filesystem::u8path(previous);
             std::ifstream input(state, std::ios::binary);
             const std::string saved{std::istreambuf_iterator<char>(input), {}};
             if (!saved.empty()) {
@@ -479,6 +974,8 @@ private:
                     const auto path = std::filesystem::u8path(saved);
                     profile = loadProfile(path);
                     profilePath = path;
+                    if (lastLoadedProfilePath.empty())
+                        lastLoadedProfilePath = path;
                     restoreNamedProfile = true;
                     logLine("Restored last profile for " + profile.host);
                     return;
@@ -511,27 +1008,83 @@ private:
             connectionFields.port = profile.port;
             connectionFields.identity = profile.identity;
             saveProfile(folder / "last-connection.toml", connectionFields);
-            auto staging = folder / ".last-profile";
-            for (unsigned index = 1; !std::filesystem::create_directory(staging); ++index)
-                staging = folder / (".last-profile-" + std::to_string(index));
-            const auto temporary = staging / "path";
-            std::error_code ignored;
-            try {
-                std::ofstream output(temporary, std::ios::binary);
-                if (useNamedProfile)
-                    output << profilePath.u8string();
-                output.close();
-                if (!output)
-                    throw std::runtime_error("Could not write the profile path.");
-                std::filesystem::rename(temporary, state);
-            } catch (...) {
-                std::filesystem::remove(temporary, ignored);
-                std::filesystem::remove(staging, ignored);
-                throw;
-            }
-            std::filesystem::remove(staging, ignored);
+            writeStateFile(state, useNamedProfile ? profilePath.u8string() : std::string{});
         } catch (const std::exception &error) {
             logLine(std::string("Could not remember the last profile: ") + error.what());
+        }
+    }
+
+    void rememberLoadedProfile()
+    {
+        try {
+            const auto state = lastProfileState();
+            if (!state.empty())
+                writeStateFile(state.parent_path() / "last-loaded-profile", lastLoadedProfilePath.u8string());
+        } catch (const std::exception &error) {
+            logLine(std::string("Could not remember the loaded profile: ") + error.what());
+        }
+    }
+
+    void restoreProfilePaths()
+    {
+        const auto state = lastProfileState();
+        if (!state.empty()) {
+            std::ifstream input(state.parent_path() / "profile-path-history", std::ios::binary);
+            std::string path;
+            while (profilePaths.size() < profileHistoryLimit && std::getline(input, path, '\0')) {
+                if (!path.empty() && path.size() <= 1023 &&
+                    std::find(profilePaths.begin(), profilePaths.end(), path) == profilePaths.end())
+                    profilePaths.push_back(std::move(path));
+            }
+        }
+        if (profilePaths.empty()) {
+            if (!lastLoadedProfilePath.empty())
+                profilePaths.push_back(lastLoadedProfilePath.u8string());
+            if (!profilePath.empty() && profilePath != lastLoadedProfilePath)
+                profilePaths.push_back(profilePath.u8string());
+        }
+    }
+
+    void addProfilePath(const std::filesystem::path &path)
+    {
+        const auto value = path.u8string();
+        if (value.size() > 1023)
+            return;
+        profilePaths.erase(std::remove(profilePaths.begin(), profilePaths.end(), value), profilePaths.end());
+        profilePaths.insert(profilePaths.begin(), value);
+        if (profilePaths.size() > profileHistoryLimit)
+            profilePaths.pop_back();
+        try {
+            const auto state = lastProfileState();
+            if (!state.empty()) {
+                std::string history;
+                for (const auto &entry : profilePaths) {
+                    history += entry;
+                    history += '\0';
+                }
+                writeStateFile(state.parent_path() / "profile-path-history", history);
+            }
+        } catch (const std::exception &error) {
+            logLine(std::string("Could not save the profile path history: ") + error.what());
+        }
+    }
+
+    void chooseProfilePath(TInputLine &file)
+    {
+        const auto origin = deskTop->makeLocal(file.makeGlobal(TPoint{0, 1}));
+        const int width = std::min<int>(72, deskTop->size.x);
+        const int height = std::min<int>(std::min<int>(profilePaths.size(), 8) + 2, deskTop->size.y);
+        if (width < 12 || height < 3)
+            return;
+        const int x = std::clamp<int>(origin.x, 0, deskTop->size.x - width);
+        const int y = std::clamp<int>(origin.y, 0, deskTop->size.y - height);
+        auto *popup = new ProfileHistoryPopup(TRect(x, y, x + width, y + height), profilePaths);
+        const Dialog owner(popup);
+        if (deskTop->execView(popup) == cmOK) {
+            const auto &selected = profilePaths.at(popup->selection());
+            char value[1024]{};
+            selected.copy(value, static_cast<size_t>(file.maxLen));
+            file.setData(value);
         }
     }
 
@@ -545,7 +1098,9 @@ private:
         }
         profilePath = path;
         restoreNamedProfile = true;
+        updateProfileName();
         rememberLastProfile();
+        addProfilePath(path);
         logLine("Saved profile for " + profile.host);
         messageBox("Profile saved.", mfInformation | mfOKButton);
     }
@@ -574,6 +1129,25 @@ private:
         startConnection(ConnectionMode::forwarding);
     }
 
+    void openSshTerminal()
+    {
+        auto current = activeConnection();
+        const auto *window = deskTop->current;
+        if (!window || !current ||
+            std::find(current->fileManagers.begin(), current->fileManagers.end(), window) ==
+                current->fileManagers.end()) {
+            startConnection(ConnectionMode::terminal);
+            return;
+        }
+        if (pending.valid() || completing)
+            return;
+        pendingProfile = current->profile;
+        pendingProfilePath = current->profilePath;
+        pendingPassword = current->password;
+        pendingMode = ConnectionMode::additional;
+        pending = std::async(std::launch::async, connectTo, pendingProfile);
+    }
+
     void startConnection(ConnectionMode mode)
     {
         if (pending.valid() || completing) {
@@ -593,6 +1167,7 @@ private:
             profile.port == previousPort && profile.identity == previousIdentity;
         // An edited endpoint stays a draft until the user saves it as a named profile.
         restoreNamedProfile = sameEndpoint && restoreNamedProfile;
+        updateProfileName();
         rememberLastProfile(restoreNamedProfile);
         pendingMode = mode;
         pendingRules = mode == ConnectionMode::forwarding ? profile.tunnels : std::vector<ForwardRule>{};
@@ -632,18 +1207,18 @@ private:
             return;
         if (!verifyHost(session.get()))
             return;
-        if (!authenticateWithoutPrompt(session.get())) {
-            if (!previous->password ||
-                ssh_userauth_password(session.get(), nullptr, previous->password->value) != SSH_AUTH_SUCCESS)
-                throw std::runtime_error("SSH reconnect authentication failed. Open a new SSH session to sign in again.");
-        }
+        auto password = previous->password;
+        if (!authenticateSshKeyOrNone(session.get()) &&
+            !authenticateWithPrompts(session.get(), &password, previous->password))
+            return;
 
         // Old file-manager and editor windows retain their original SSH session.
         auto next = std::make_shared<InteractiveConnection>(
             std::move(session), previous->profile, previous->profilePath);
         connections.emplace_back(next);
         reconnectTerminal(*previous->terminal, next);
-        next->password = std::move(previous->password);
+        next->password = std::move(password);
+        previous->password.reset();
         logLine("SSH terminal reconnected");
     }
 
@@ -656,15 +1231,15 @@ private:
         completing = true;
         try {
             auto session = pending.get();
-            std::unique_ptr<SshPassword> password;
+            std::shared_ptr<const SshPassword> password;
             if (pendingMode == ConnectionMode::reconnect) {
                 finishReconnect(std::move(session));
-            } else if (verifyHost(session.get()) && authenticate(session.get(),
-                       pendingMode == ConnectionMode::terminal ? &password : nullptr)) {
+            } else if (verifyHost(session.get()) && signIn(session.get(), password)) {
                 auto bounds = deskTop->getExtent();
                 TWindow *window = nullptr;
                 const char *message = nullptr;
                 switch (pendingMode) {
+                    case ConnectionMode::additional:
                     case ConnectionMode::terminal: {
                         auto connection = std::make_shared<InteractiveConnection>(
                             std::move(session), std::move(pendingProfile), std::move(pendingProfilePath));
@@ -692,6 +1267,7 @@ private:
             showError(error.what());
         }
         reconnectTarget.reset();
+        pendingPassword.reset();
         completing = false;
     }
 
@@ -739,6 +1315,9 @@ private:
             manager->select();
             return;
         }
+        const auto currentPath = restoreNamedProfile ? profilePath : std::filesystem::path{};
+        if (connection->profilePath == currentPath && sameServer(connection->profile, profile))
+            connection->profile.sftpStart = profile.sftpStart;
         const auto rememberDirectories = [this](InteractiveConnection &source,
                                                const SftpDirectories &directories) {
             source.profile.sftp = directories;
@@ -781,52 +1360,151 @@ private:
         }
     }
 
-    bool authenticateWithoutPrompt(ssh_session session)
+    bool signIn(ssh_session session, std::shared_ptr<const SshPassword> &password)
     {
-        const int unauthenticated = ssh_userauth_none(session, nullptr);
-        if (unauthenticated == SSH_AUTH_SUCCESS)
-            return true;
-        if (unauthenticated == SSH_AUTH_ERROR)
-            sshFailure(session, "Could not begin SSH authentication");
-
-        const int methods = ssh_userauth_list(session, nullptr);
-        if (methods & SSH_AUTH_METHOD_PUBLICKEY) {
-            if (ssh_userauth_publickey_auto(session, nullptr, nullptr) == SSH_AUTH_SUCCESS)
-                return true;
+        if (pendingMode == ConnectionMode::additional) {
+            password = pendingPassword;
+            return authenticateSshKeyOrNone(session) ||
+                   authenticateWithPrompts(session, &password, pendingPassword);
         }
-
-        return false;
+        return authenticate(session, pendingMode == ConnectionMode::terminal ? &password : nullptr);
     }
 
-    bool authenticate(ssh_session session, std::unique_ptr<SshPassword> *savedPassword)
+    bool authenticate(ssh_session session, std::shared_ptr<const SshPassword> *savedPassword)
     {
-        if (authenticateWithoutPrompt(session))
+        if (authenticateSshKeyOrNone(session))
             return true;
-        const int remaining = ssh_userauth_list(session, nullptr);
-        if (!(remaining & SSH_AUTH_METHOD_PASSWORD))
-            throw std::runtime_error("SSH authentication requires an available private key or password.");
-        auto dialog = makeDialog(57, 8, "SSH authentication");
-        auto *password = static_cast<PasswordLine *>(
-            addField(*dialog, 2, "~P~assword", 511, {}, true));
-        addButtons(*dialog, "Sign in");
-        password->select();
-        while (deskTop->execView(dialog.get()) == cmOK) {
-            const int result = ssh_userauth_password(session, nullptr, password->data);
-            if (result == SSH_AUTH_SUCCESS && savedPassword) {
-                *savedPassword = std::make_unique<SshPassword>();
-                std::copy_n(password->data, std::char_traits<char>::length(password->data) + 1,
-                            (*savedPassword)->value);
+        if (!(ssh_userauth_list(session, nullptr) & (SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_INTERACTIVE)))
+            throw std::runtime_error("SSH authentication requires an available private key or password. "
+                                     "This server does not offer password sign-in.");
+
+        const auto &identity = pendingProfile.identity;
+        if (!identity.empty() && identity.compare(0, 7, "pkcs11:") != 0) {
+            auto path = std::filesystem::u8path(identity);
+            if (identity.front() == '~' || identity.find('%') != identity.npos) {
+                char *expanded = nullptr;
+                if (ssh_options_get(session, SSH_OPTIONS_IDENTITY, &expanded) == SSH_OK && expanded) {
+                    const std::unique_ptr<char, decltype(&ssh_string_free_char)> resolved(
+                        expanded, ssh_string_free_char);
+                    path = std::filesystem::u8path(resolved.get());
+                }
             }
-            std::fill_n(password->data, password->maxLen + 1, '\0');
-            char blank[512]{};
-            password->setData(blank);
-            if (result == SSH_AUTH_SUCCESS)
-                return true;
-            if (result == SSH_AUTH_ERROR)
-                sshFailure(session, "SSH authentication failed");
-            showError("The server rejected the password.");
+            std::error_code error;
+            if (!std::filesystem::is_regular_file(path, error))
+                showError("Private key file could not be found or accessed:\n" +
+                          identity + "\nContinue with SSH sign-in.");
         }
-        return false;
+        return authenticateWithPrompts(session, savedPassword);
+    }
+
+    static std::shared_ptr<const SshPassword> copyPassword(const char *answer)
+    {
+        auto saved = std::make_shared<SshPassword>();
+        std::copy_n(answer, std::char_traits<char>::length(answer) + 1, saved->value);
+        return saved;
+    }
+
+    bool authenticateWithPrompts(ssh_session session, std::shared_ptr<const SshPassword> *savedPassword,
+                                 const std::shared_ptr<const SshPassword> &cached = {})
+    {
+        const int methods = ssh_userauth_list(session, nullptr);
+        if (methods & SSH_AUTH_METHOD_PASSWORD) {
+            if (cached) {
+                const int result = ssh_userauth_password(session, nullptr, cached->value);
+                if (result == SSH_AUTH_SUCCESS)
+                    return true;
+                if (result == SSH_AUTH_ERROR)
+                    sshFailure(session, "SSH authentication failed");
+                if (result == SSH_AUTH_PARTIAL)
+                    return authenticateInteractive(session, savedPassword);
+                showError("The server rejected the previous password.");
+            }
+
+            auto dialog = makeDialog(57, 8, "SSH authentication");
+            auto *password = addField(*dialog, 2, "~P~assword", 511, {}, true);
+            addButtons(*dialog, "Sign in");
+            password->select();
+            while (deskTop->execView(dialog.get()) == cmOK) {
+                const int result = ssh_userauth_password(session, nullptr, password->data);
+                if (result == SSH_AUTH_SUCCESS) {
+                    if (savedPassword)
+                        *savedPassword = copyPassword(password->data);
+                    return true;
+                }
+                if (result == SSH_AUTH_ERROR)
+                    sshFailure(session, "SSH authentication failed");
+                if (result == SSH_AUTH_PARTIAL)
+                    return authenticateInteractive(session, savedPassword);
+                std::fill_n(password->data, password->maxLen + 1, '\0');
+                password->selectAll(True);
+                showError("The server rejected the password.");
+            }
+            return false;
+        }
+        return authenticateInteractive(session, savedPassword, cached);
+    }
+
+    bool authenticateInteractive(ssh_session session, std::shared_ptr<const SshPassword> *savedPassword,
+                                 std::shared_ptr<const SshPassword> cached = {})
+    {
+        if (!(ssh_userauth_list(session, nullptr) & SSH_AUTH_METHOD_INTERACTIVE))
+            throw std::runtime_error("This server does not offer keyboard-interactive sign-in.");
+
+        while (true) {
+            std::shared_ptr<const SshPassword> password;
+            int answered = 0;
+            int rounds = 0;
+            int result = ssh_userauth_kbdint(session, nullptr, nullptr);
+            while (result == SSH_AUTH_INFO) {
+                if (++rounds > 32)
+                    throw std::runtime_error("The server sent too many keyboard-interactive prompts.");
+                const int count = ssh_userauth_kbdint_getnprompts(session);
+                if (count < 0)
+                    sshFailure(session, "Could not read keyboard-interactive prompts");
+                const auto *instruction = ssh_userauth_kbdint_getinstruction(session);
+                for (int index = 0; index < count; ++index) {
+                    char echo = 0;
+                    const auto *prompt = ssh_userauth_kbdint_getprompt(session, index, &echo);
+                    if (!prompt)
+                        sshFailure(session, "Could not read a keyboard-interactive prompt");
+                    const bool passwordPrompt = count == 1 && answered == 0 && !echo &&
+                                                isSshPasswordPrompt(prompt);
+                    std::shared_ptr<const SshPassword> answer;
+                    if (passwordPrompt && cached) {
+                        answer = std::exchange(cached, {});
+                    } else {
+                        auto dialog = makeDialog(68, 12, "SSH authentication");
+                        auto challenge = displayText(prompt);
+                        if (index == 0 && instruction && *instruction)
+                            challenge += "\n\n" + displayText(instruction);
+                        dialog->insert(new TStaticText(TRect(3, 2, 65, 7), challenge.c_str()));
+                        auto *input = addField(*dialog, 7, "~A~nswer", 511, {}, !echo);
+                        addButtons(*dialog, "Continue");
+                        input->select();
+                        if (deskTop->execView(dialog.get()) != cmOK)
+                            return false;
+                        answer = copyPassword(input->data);
+                    }
+                    if (passwordPrompt)
+                        password = answer;
+                    if (ssh_userauth_kbdint_setanswer(session, index, answer->value) != SSH_OK)
+                        sshFailure(session, "Could not submit the keyboard-interactive response");
+                    ++answered;
+                }
+                result = ssh_userauth_kbdint(session, nullptr, nullptr);
+            }
+            if (result == SSH_AUTH_SUCCESS) {
+                if (savedPassword && answered == 1 && password)
+                    *savedPassword = std::move(password);
+                return true;
+            }
+            if (result == SSH_AUTH_ERROR)
+                sshFailure(session, "SSH keyboard-interactive authentication failed");
+            if (result != SSH_AUTH_DENIED || answered == 0)
+                throw std::runtime_error("SSH keyboard-interactive authentication could not be completed.");
+            showError(answered == 1 && password ? "The server rejected the password." :
+                                                   "The server rejected the keyboard-interactive responses.");
+        }
     }
 
     void showLog()
@@ -843,6 +1521,81 @@ private:
             deskTop->insert(view);
     }
 
+    void updateProfileName()
+    {
+        static_cast<ProfileMenuBar *>(menuBar)->setProfile(
+            restoreNamedProfile ? profilePath : std::filesystem::path{});
+    }
+
+    void applyStartupColorDefaults()
+    {
+        static constexpr std::pair<std::string_view, unsigned char> defaults[] = {
+            {"dialog_button", 48},
+            {"dialog_button_shortcut", 62},
+            {"dialog_default_button", 59},
+            {"dialog_focused_button", 63},
+            {"dialog_input_selection", 95},
+            {"dialog_list_focus", 31},
+            {"menu_selected", 48},
+            {"menu_selected_disabled", 56},
+            {"menu_selected_shortcut", 52},
+        };
+        for (size_t i = 0; i < paletteFields.size(); ++i)
+            for (const auto &[name, value] : defaults)
+                if (name == paletteFields[i].name && !profile.colors[i])
+                    profile.colors[i] = value;
+    }
+
+    void applyProfileColors()
+    {
+        auto &palette = getPalette();
+        palette = defaultPalette;
+        for (size_t i = 0; i < paletteFields.size(); ++i)
+            if (profile.colors[i])
+                palette[paletteFields[i].index] = *profile.colors[i];
+        redraw();
+    }
+
+    void persistOptions()
+    {
+        if (restoreNamedProfile && !profilePath.empty())
+            saveProfileOptions(profilePath, profile);
+    }
+
+    void editFileManagerOptions()
+    {
+        auto dialog = makeDialog(65, 12, "File manager options");
+        auto *local = addField(*dialog, 3, nullptr, 1023, profile.sftpStart.local);
+        auto *remote = addField(*dialog, 6, nullptr, 1023, profile.sftpStart.remote);
+        dialog->insert(new TLabel(TRect(3, 2, 62, 3), "Local initial directory", local));
+        dialog->insert(new TLabel(TRect(3, 5, 62, 6), "Remote initial directory", remote));
+        dialog->insert(new TStaticText(TRect(3, 8, 62, 9), "Leave empty to use the last directory."));
+        addButtons(*dialog, "OK");
+        local->select();
+        while (deskTop->execView(dialog.get()) == cmOK) {
+            SftpDirectories value{local->data, remote->data};
+            if (!value.local.empty() && !std::filesystem::u8path(value.local).is_absolute()) {
+                showError("Enter an absolute local directory path.");
+                local->select();
+                continue;
+            }
+            if (!value.remote.empty() && value.remote.front() != '/') {
+                showError("Enter an absolute remote directory path.");
+                remote->select();
+                continue;
+            }
+
+            auto previous = std::exchange(profile.sftpStart, std::move(value));
+            try {
+                persistOptions();
+            } catch (...) {
+                profile.sftpStart = std::move(previous);
+                throw;
+            }
+            return;
+        }
+    }
+
     void colors()
     {
         auto &groups = *new TColorGroup("Desktop") + *new TColorItem("Background", 1) +
@@ -853,15 +1606,29 @@ private:
             (*new TColorGroup("Dialogs") +
                 *new TColorItem("Frame/background", 33) + *new TColorItem("Text", 37) +
                 *new TColorItem("Label", 38) + *new TColorItem("Normal button", 41) +
-                *new TColorItem("Default button", 42) + *new TColorItem("Input", 50));
+                *new TColorItem("Default button", 42) + *new TColorItem("Focused button", 43) +
+                *new TColorItem("Disabled button", 44) + *new TColorItem("Button shortcut", 45) +
+                *new TColorItem("Input", 50) + *new TColorItem("Input selection", 51) +
+                *new TColorItem("List focus", 58) +
+                *new TColorItem("List selection", 59));
         auto *dialog = new TColorDialog(static_cast<TPalette *>(nullptr), &groups);
         if (validView(dialog)) {
             dialog->setData(&getPalette());
-            if (deskTop->execView(dialog) == cmOK) {
-                getPalette() = *dialog->pal;
-                redraw();
+            const bool accepted = deskTop->execView(dialog) == cmOK;
+            if (accepted) {
+                const auto &palette = *dialog->pal;
+                for (size_t i = 0; i < paletteFields.size(); ++i) {
+                    const int index = paletteFields[i].index;
+                    if (palette[index] == defaultPalette[index])
+                        profile.colors[i].reset();
+                    else
+                        profile.colors[i] = palette[index].toBIOS();
+                }
+                applyProfileColors();
             }
             destroy(dialog);
+            if (accepted)
+                persistOptions();
         }
     }
 };
@@ -902,12 +1669,17 @@ int main()
 #ifdef _WIN32
     if (std::getenv("WT_SESSION") && !std::getenv("COLORTERM"))
         _putenv_s("COLORTERM", "truecolor");
+    const ConsoleGreen consoleGreen;
+    restoreConsoleSize();
 #endif
     if (ssh_init() != SSH_OK)
         return 1;
     {
         ClientApplication app;
         app.run();
+#ifdef _WIN32
+        rememberConsoleSize(app.size);
+#endif
     }
     ssh_finalize();
 }

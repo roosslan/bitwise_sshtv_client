@@ -4,6 +4,24 @@ workflow:
 
 stages: [build]
 
+debian-build:
+  stage: build
+  tags: [debian-12]
+  script:
+    - |
+      base_version=$(sed -nE 's/^project\(BitwiseSSHTV VERSION ([0-9]+\.[0-9]+)\.[0-9]+[[:space:]].*/\1/p' CMakeLists.txt)
+      test -n "$base_version" || { echo "Could not read the base version from CMakeLists.txt" >&2; exit 1; }
+      major=${base_version%.*}
+      minor=${base_version#*.}
+      version="$major.$((minor + CI_PIPELINE_IID)).0"
+      echo "Building Bitwise SSHTV Client $version"
+      cmake -S . -B build/ci/debian -DCMAKE_BUILD_TYPE=Release -DBITWISE_SSHTV_VERSION="$version"
+      cmake --build build/ci/debian --parallel
+  artifacts:
+    name: "bitwise-sshtv-debian-12-$CI_PIPELINE_IID"
+    paths:
+      - build/ci/debian/bitwise_sshtv
+
 windows-installer:
   stage: build
   tags: [saas-windows-medium-amd64]

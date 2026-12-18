@@ -9,6 +9,7 @@
 #include <string_view>
 
 struct SessionDeleter {
+    socket_t proxySocket = SSH_INVALID_SOCKET;
     void operator()(ssh_session session) const;
 };
 using Session = std::unique_ptr<ssh_session_struct, SessionDeleter>;

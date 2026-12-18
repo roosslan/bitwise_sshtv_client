@@ -298,17 +298,20 @@ public:
             clearEvent(event);
             return;
         }
-        auto code = terminalKey(key.keyCode);
+        const bool ctrlLeft = hotkey == kbCtrlLeft;
+        const bool ctrlRight = hotkey == kbCtrlRight;
+        auto code = terminalKey(ctrlLeft ? kbLeft : ctrlRight ? kbRight : key.keyCode);
         static constexpr std::array<ushort, 12> functionKeys{
             kbF1, kbF2, kbF3, kbF4, kbF5, kbF6, kbF7, kbF8, kbF9, kbF10, kbF11, kbF12};
         const auto fn = std::find(functionKeys.begin(), functionKeys.end(), key.keyCode);
         if (fn != functionKeys.end())
             code = static_cast<VTermKey>(VTERM_KEY_FUNCTION(1 + (fn - functionKeys.begin())));
 
-        if (code != VTERM_KEY_NONE)
-            vterm_keyboard_key(terminal.get(), code,
-                               key.keyCode == kbShiftTab ? VTERM_MOD_SHIFT : VTERM_MOD_NONE);
-        else if (key.textLength)
+        if (code != VTERM_KEY_NONE) {
+            const auto modifier = ctrlLeft || ctrlRight ? VTERM_MOD_CTRL :
+                key.keyCode == kbShiftTab ? VTERM_MOD_SHIFT : VTERM_MOD_NONE;
+            vterm_keyboard_key(terminal.get(), code, modifier);
+        } else if (key.textLength)
             outbound.append(key.text, key.textLength);
         else if (key.charScan.charCode > 0 && key.charScan.charCode < 32)
             outbound.push_back(static_cast<char>(key.charScan.charCode));

@@ -1,4 +1,5 @@
 #include "connection.h"
+#include "proxy.h"
 #include <algorithm>
 #include <cctype>
 #include <stdexcept>
@@ -72,6 +73,8 @@ void SessionDeleter::operator()(ssh_session session) const
 {
     ssh_disconnect(session);
     ssh_free(session);
+    if (proxySocket != SSH_INVALID_SOCKET)
+        closeProxySocket(proxySocket);
 }
 
 void sshFailure(ssh_session session, const char *context)
@@ -165,7 +168,7 @@ Session connectTo(const Profile &profile)
 
     if (!profile.identity.empty() &&
         ssh_options_set(session.get(), SSH_OPTIONS_IDENTITY, profile.identity.c_str()) != SSH_OK)
-        sshFailure(session.get(), "Could not configure the private key");
+        throw std::runtime_error("Could not configure the private key.");
 
     for (size_t index = 0; index < profile.algorithms.size(); ++index) {
         const auto group = static_cast<AlgorithmGroup>(index);
@@ -182,6 +185,8 @@ Session connectTo(const Profile &profile)
             sshFailure(session.get(), algorithmFields[index]);
     }
 
+    if (profile.proxy.enabled)
+        attachProxy(session, profile, std::chrono::seconds(timeout));
     if (ssh_connect(session.get()) != SSH_OK)
         sshFailure(session.get(), "SSH connection failed");
     return session;

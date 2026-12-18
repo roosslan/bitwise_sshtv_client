@@ -2,6 +2,8 @@
 
 A C++17 terminal-based SSH and SFTP client for Windows 10/11 x64 and Linux. The interface uses [magiblot Turbo Vision](https://github.com/magiblot/tvision), SSH and SFTP use libssh, and the embedded terminal uses libvterm.
 
+![bw-sshtv.gif](assets/bw-sshtv.gif)
+
 ## Using the client
 
 **Options → File manager** sets the local and remote directories to open in new file manager windows. Leave a path empty to use the last directory for that panel. Both settings belong to the TOML profile.
@@ -48,6 +50,12 @@ Choose **Session → Shell link file manager** after signing in. The shared file
 On the first connection, the client displays the server key's SHA-256 fingerprint. Confirmed keys are stored in the libssh known_hosts file. Passwords are entered interactively. The optional identity field stores the path to a private key.
 
 **Options** contains **Key exchange**, **Host key**, **Encryption**, **Data integrity**, and **Compression**. **Space** toggles an algorithm, **Up** and **Down** set preference order, and **Reset** restores libssh defaults. Saving a profile writes all explicitly selected groups to the TOML `[algorithms]` table in preference order. An empty selection uses the defaults for that group. Available algorithms depend on the libssh build.
+
+Use **Options → Proxy...** to enable an HTTP CONNECT or SOCKS5 proxy for new SSH
+connections. Leave the credentials empty for a proxy with no authentication.
+HTTP uses Basic authentication and SOCKS5 uses username/password authentication.
+The profile stores these settings in `[proxy]`, including the proxy password as
+plain text if supplied. Building the client requires libssh 0.10 or later.
 
 Use **Session → Edit port forwardings** to add rules. Choose **Server2client** or **Client2server** in the Direction dropdown. **OK** in the main Port forwardings dialog applies the rules and starts the listeners over a separate SSH session. Confirm an empty rule list or close the listener window to stop forwarding. Save the profile to keep the rules in TOML. S2C requires permission for remote forwarding on the server. New listeners default to 127.0.0.1.
 
@@ -96,14 +104,16 @@ cmake --build build --config Release
 
 Local distributable builds can be kept in the Git-ignored `bin/` directory.
 
-### Debian and CentOS Stream
+### Ubuntu, Debian, and CentOS Stream
 
 Keep the automatic Turbo Vision download or add `-DTVISION_SOURCE_DIR=/path/to/tvision` to the configure command below. Turbo Vision uses ncurses on Linux.
 
-Debian 12 or later:
+Ubuntu 24.04 LTS or later, or Debian 12 or later:
 
 ```sh
-sudo apt install build-essential cmake git pkg-config libncurses-dev libssh-dev libtomlplusplus-dev libglib2.0-dev
+sudo apt update
+sudo apt install build-essential ca-certificates cmake dpkg-dev git pkg-config \
+    libncurses-dev libssh-dev libtomlplusplus-dev libglib2.0-dev
 ```
 
 CentOS Stream 9 or later:
@@ -119,6 +129,26 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ./build/bitwise_sshtv
 ```
+
+To package and install on Ubuntu or Debian:
+
+```sh
+cpack --config build/CPackConfig.cmake -G DEB -B build/deb
+sudo apt install ./build/deb/bitwise-sshtv_*.deb
+bitwise_sshtv
+```
+
+CPack derives runtime dependencies from the compiled executable. Build the package
+on the distribution and architecture where it will be installed. For a direct
+installation on Linux, use `sudo cmake --install build --component BitwiseSSHTVRuntime`.
+
+## Application settings
+
+`sshtv.toml` next to the executable stores the last profile, profile history,
+last connection fields, and the size and position of the classic Windows console.
+If the executable directory is read-only, the client can save the file in its
+per-user settings directory. On first use, it imports settings from the older
+individual files. Server profiles and the optional activity log are separate files.
 
 ## CI builds and releases
 

@@ -3,6 +3,7 @@
 
 #include <libssh/sftp.h>
 #ifdef _WIN32
+#include "shell-menu.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -307,6 +308,21 @@ public:
         options &= ~ofPreProcess;
     }
 
+#ifdef _WIN32
+    const Entry *focusEntryAt(TPoint where)
+    {
+        if (!mouseInView(where))
+            return nullptr;
+        const int row = topItem + makeLocal(where).y;
+        if (row >= range || entries[row].name == "..")
+            return nullptr;
+        select();
+        focusItem(row);
+        drawView();
+        return &entries[row];
+    }
+#endif
+
     void handleEvent(TEvent &event) override
     {
         if (event.what == evKeyDown &&
@@ -389,13 +405,21 @@ public:
         return result;
     }
 
-    void display(std::vector<Entry> data, std::string_view focusName = {})
+    void display(std::vector<Entry> data, std::string_view focusName = {}, bool preserveMarks = false)
     {
         sortEntries(data);
         if (data.size() > static_cast<size_t>(std::numeric_limits<short>::max()))
             data.resize(std::numeric_limits<short>::max());
         entries = std::move(data);
-        marked.clear();
+        if (preserveMarks) {
+            std::set<std::string> remaining;
+            for (const auto &entry : entries)
+                if (marked.count(entry.name))
+                    remaining.insert(entry.name);
+            marked.swap(remaining);
+        } else {
+            marked.clear();
+        }
         setRange(static_cast<short>(entries.size()));
         if (range) {
             const auto item = std::find_if(entries.begin(), entries.end(), [focusName](const Entry &entry) {
@@ -1279,6 +1303,47 @@ public:
             }
         }
 
+#ifdef _WIN32
+        if (event.what == evMouseDown && (event.mouse.buttons & mbRightButton) &&
+            localPanel->mouseInView(event.mouse.where)) {
+            const auto *entry = localPanel->focusEntryAt(event.mouse.where);
+            clearEvent(event);
+            if (entry) {
+                const auto name = entry->name;
+                runAction([this, &name] {
+                    if (showShellMenu(localPath / localName(name)))
+                        setLocal(localPath, listLocal(localPath), name);
+                });
+            }
+            return;
+        }
+#endif
+
+        if (event.what == evKeyDown && !(event.keyDown.controlKeyState & kbPaste)) {
+            const TKey key(event.keyDown.keyCode, event.keyDown.controlKeyState);
+            if (!localSelected() && key == kbCtrlX) {
+                clearEvent(event);
+                if (!transfer.valid())
+                    runAction([this] {
+                        auto entries = selectedEntries();
+                        cutRemotePath = remotePath;
+                        cutEntries = std::move(entries);
+                    });
+                return;
+            }
+            if (!cutEntries.empty() && (key == kbCtrlV || key == kbShiftIns)) {
+                clearEvent(event);
+                if (!transfer.valid())
+                    runAction([this] { pasteCutEntries(); });
+                return;
+            }
+        }
+
+        if (event.what == evKeyDown && !localSelected() && isContextMenuKey(event.keyDown)) {
+            clearEvent(event);
+            runAction([this] { openRemoteContextMenu(); });
+            return;
+        }
         if (event.what == evKeyDown && event.keyDown.keyCode == kbEnter) {
             clearEvent(event);
             runAction([this] { openDirectory(); });
@@ -1308,9 +1373,9 @@ public:
                 if (!transfer.valid() || command == cmChangeFolder)
                     runAction([this, command] {
                         switch (command) {
-                            case cmCopyFile: startTransfer(false); break;
+                            case cmCopyFile: startTransfer(false, selectedEntries()); break;
                             case cmChangeFolder: changeFolder(); break;
-                            case cmRecycle: deleteEntries(); break;
+                            case cmRecycle: deleteEntries(selectedEntries()); break;
                             case cmViewFile: viewFile(); break;
                             case cmEditFile: editFile(); break;
                             case cmMoveFile: moveFiles(); break;
@@ -1337,6 +1402,131 @@ public:
     }
 
 private:
+    void pasteCutEntries()
+    {
+        const bool toLocal = localSelected();
+        if (!toLocal && remotePath == cutRemotePath)
+            return;
+
+        std::vector<Entry> current;
+        {
+            BlockingSsh blocking(*connection);
+            const auto source = remoteFiles->listRemote(cutRemotePath);
+            for (const auto &cut : cutEntries) {
+                const auto found = std::find_if(source.begin(), source.end(), [&](const Entry &entry) {
+                    return entry.name == cut.name && entry.directory == cut.directory &&
+                           entry.regular == cut.regular;
+                });
+                if (found == source.end())
+                    throw std::runtime_error("The cut item is no longer available: " + displayText(cut.name));
+                current.push_back(*found);
+            }
+        }
+        if (toLocal) {
+            startTransfer(true, current, {}, false, cutRemotePath);
+            return;
+        }
+
+        const auto label = describe(current);
+        if (!confirm("Move " + label + " on the server?\nDestination: " + displayText(remotePath)))
+            return;
+        BlockingSsh blocking(*connection);
+        const auto destination = remoteFiles->listRemote(remotePath);
+        for (const auto &entry : current) {
+            const auto source = joinRemote(cutRemotePath, entry.name);
+            if (entry.directory &&
+                (remotePath == source || remotePath.compare(0, source.size() + 1, source + "/") == 0))
+                throw std::runtime_error("Cannot move a directory into itself: " + displayText(entry.name));
+            if (std::any_of(destination.begin(), destination.end(), [&](const Entry &target) {
+                    return target.name == entry.name;
+                }))
+                throw std::runtime_error("The destination already contains " + displayText(entry.name) + ".");
+        }
+        size_t completed = 0;
+        try {
+            for (const auto &entry : current) {
+                const auto target = joinRemote(remotePath, entry.name);
+                remoteFiles->moveRemoteItem(joinRemote(cutRemotePath, entry.name), target);
+                ++completed;
+                logLine("Move " + entry.name + " on server completed: " + target);
+            }
+        } catch (...) {
+            consumeCutEntries(completed);
+            setRemote(remotePath, remoteFiles->listRemote(remotePath));
+            throw;
+        }
+        consumeCutEntries(completed);
+        setRemote(remotePath, remoteFiles->listRemote(remotePath));
+    }
+
+    void consumeCutEntries(size_t count)
+    {
+        cutEntries.erase(cutEntries.begin(), cutEntries.begin() + count);
+        if (cutEntries.empty())
+            cutRemotePath.clear();
+    }
+
+    static bool isContextMenuKey(const KeyDownEvent &key)
+    {
+#ifdef _WIN32
+        // The Windows console backend preserves the extended Application key scan code.
+        constexpr uchar menuScanCode = 0x5D;
+        if (key.charScan.scanCode == menuScanCode && (key.controlKeyState & kbEnhanced) &&
+            !(key.controlKeyState & (kbShift | kbCtrlShift | kbAltShift)))
+            return true;
+#endif
+        return TKey(key.keyCode, key.controlKeyState) == kbShiftF10;
+    }
+
+    void openRemoteContextMenu()
+    {
+        const auto *selected = remotePanel->selected();
+        if (!selected || selected->name == ".." || (!selected->regular && !selected->directory))
+            return;
+        const auto name = selected->name;
+        const bool directory = selected->directory;
+        constexpr ushort renameCommand = 156;
+        auto &items = *new TMenuItem("~V~iew", cmViewFile, kbNoKey)
+            + *new TMenuItem(directory ? "~R~ename directory" : "~R~ename file", renameCommand, kbNoKey)
+            + *new TMenuItem(directory ? "D~o~wnload directory" : "D~o~wnload file", cmCopyFile, kbNoKey)
+            + *new TMenuItem(directory ? "~D~elete directory" : "~D~elete file", cmRecycle, kbNoKey);
+        const auto where = remotePanel->makeGlobal(TPoint{1, remotePanel->focused - remotePanel->topItem});
+        const auto command = popupMenu(where, items);
+        {
+            BlockingSsh blocking(*connection);
+            setRemote(remotePath, remoteFiles->listRemote(remotePath), name, true);
+        }
+        if (!command || (transfer.valid() && !(directory && command == cmViewFile)))
+            return;
+        const auto *refreshed = remotePanel->selected();
+        if (!refreshed || refreshed->name != name ||
+            !(directory ? refreshed->directory : refreshed->regular))
+            return;
+        const Entry entry = *refreshed;
+        switch (command) {
+            case cmViewFile:
+                if (directory)
+                    openDirectory();
+                else
+                    viewFile();
+                break;
+            case renameCommand: {
+                const auto requested = askPath(directory ? "Rename directory" : "Rename file",
+                                               "~N~ame", "Rename", entry.name);
+                if (requested.empty() || requested == entry.name)
+                    return;
+                if (requested == "." || requested == ".." || requested.find('/') != std::string::npos)
+                    throw std::runtime_error("Enter a name without a path.");
+                BlockingSsh blocking(*connection);
+                remoteFiles->moveRemoteItem(joinRemote(remotePath, entry.name), joinRemote(remotePath, requested));
+                setRemote(remotePath, remoteFiles->listRemote(remotePath), requested, true);
+                break;
+            }
+            case cmCopyFile: startTransfer(false, {entry}); break;
+            case cmRecycle: deleteEntries({entry}); break;
+        }
+    }
+
     class PanelHeading : public TView {
     public:
         explicit PanelHeading(FileManager &manager) :
@@ -1373,6 +1563,9 @@ private:
     std::unique_ptr<RemoteFiles> remoteFiles;
     fs::path localPath;
     std::string remotePath;
+    std::string cutRemotePath;
+    std::vector<Entry> cutEntries;
+    bool transferringCutEntries = false;
     FilePanel *localPanel = nullptr;
     FilePanel *remotePanel = nullptr;
     TScrollBar *localScroll = nullptr;
@@ -1380,6 +1573,8 @@ private:
     PanelHeading *heading = nullptr;
     std::future<void> transfer;
     std::string transferOperation;
+    std::vector<std::string> transferLogItems;
+    size_t completedTransferItems = 0;
     std::atomic<int> transferPercent{0};
     PartialFile partial;
     std::atomic<bool> cancelTransfer{false};
@@ -1500,10 +1695,11 @@ private:
         heading->drawView();
     }
 
-    void setRemote(std::string path, std::vector<Entry> entries, std::string_view focusName = {})
+    void setRemote(std::string path, std::vector<Entry> entries, std::string_view focusName = {},
+                   bool preserveMarks = false)
     {
         remotePath = std::move(path);
-        remotePanel->display(std::move(entries), focusName);
+        remotePanel->display(std::move(entries), focusName, preserveMarks);
         heading->drawView();
     }
 
@@ -1635,9 +1831,8 @@ private:
         return TProgram::deskTop->execView(dialog.get()) == cmYes;
     }
 
-    void deleteEntries()
+    void deleteEntries(const std::vector<Entry> &entries)
     {
-        const auto entries = selectedEntries();
         const bool local = localSelected();
         const auto target = describe(entries);
         if (!confirmDelete(local ? "Move " + target + " to the system Trash?" :
@@ -1646,19 +1841,22 @@ private:
 
         try {
             if (local) {
-                for (const auto &entry : entries)
+                for (const auto &entry : entries) {
                     moveToTrash(localPath / localName(entry.name));
+                    logLine("Moved to Trash: " + entry.name);
+                }
             } else {
                 BlockingSsh blocking(*connection);
-                for (const auto &entry : entries)
+                for (const auto &entry : entries) {
                     remoteFiles->deleteRemoteTree(joinRemote(remotePath, entry.name));
+                    logLine("Deleted from server: " + entry.name);
+                }
             }
         } catch (...) {
             refreshSelectedPanel();
             throw;
         }
         refreshSelectedPanel();
-        logLine((local ? "Moved to Trash: " : "Deleted from server: ") + target);
     }
 
     void makeDirectory()
@@ -1680,7 +1878,12 @@ private:
     {
         const auto entries = selectedEntries();
         const bool fromLocal = localSelected();
-        const auto target = fromLocal ? remotePath : localPath.u8string();
+        const bool includeName = entries.size() == 1 && !entries.front().directory;
+        auto target = fromLocal ? remotePath : localPath.u8string();
+        if (includeName) {
+            const auto &name = entries.front().name;
+            target = fromLocal ? joinRemote(remotePath, name) : (localPath / localName(name)).u8string();
+        }
         const auto requested = askPath("Rename or move " + describe(entries),
                                        "~N~ame or path", "OK", target);
         if (requested.empty())
@@ -1694,7 +1897,7 @@ private:
                      fs::u8path(requested).has_root_name();
 #endif
         if (isPath) {
-            startTransfer(true, requested);
+            startTransfer(true, entries, requested, includeName && requested == target);
             return;
         }
         if (entries.size() != 1)
@@ -1768,10 +1971,10 @@ private:
         }
     }
 
-    void startTransfer(bool move, const std::string &destination = {})
+    void startTransfer(bool move, const std::vector<Entry> &entries, const std::string &destination = {},
+                       bool exactDestination = false, const std::string &cutSource = {})
     {
-        const bool upload = localSelected();
-        const auto entries = selectedEntries();
+        const bool upload = cutSource.empty() && localSelected();
         const auto source = describe(entries);
         transferOperation = std::string(move ? "Move " : "Copy ") + source +
                             (upload ? " to server" : " from server");
@@ -1784,7 +1987,7 @@ private:
             return;
 
         const auto localRoot = localPath;
-        const auto remoteRoot = remotePath;
+        const auto remoteRoot = cutSource.empty() ? remotePath : cutSource;
         const auto localTarget = !upload && !destination.empty() ?
                                  localDestination(destination).lexically_normal() : localRoot;
         const auto remoteTarget = upload && !destination.empty() ?
@@ -1795,15 +1998,23 @@ private:
         transferPercent = 0;
         cancelTransfer = false;
         partial = {};
+        transferLogItems.clear();
+        completedTransferItems = 0;
+        transferringCutEntries = !cutSource.empty();
+        const auto verb = move ? "Move " : "Copy ";
+        const auto direction = upload ? " to server" : " from server";
+        for (const auto &entry : entries)
+            transferLogItems.push_back(verb + entry.name + direction);
         transfer = std::async(std::launch::async,
-            [this, upload, move, entries, localRoot, remoteRoot, localTarget, remoteTarget, profile, password, transferMode] {
+            [this, upload, move, entries, localRoot, remoteRoot, localTarget, remoteTarget, profile,
+             password, transferMode, exactDestination] {
                 auto ssh = connectTo(profile);
                 if (ssh_session_is_known_server(ssh.get()) != SSH_KNOWN_HOSTS_OK)
                     throw std::runtime_error("Could not verify the host key for the transfer connection.");
                 authenticateCachedSsh(ssh.get(), password.get());
                 RemoteFiles files(ssh.get(), transferMode, &transferPercent, &partial, &cancelTransfer);
-                const bool intoDirectory = !move || (upload ? files.isRemoteDirectory(remoteTarget) :
-                                                               fs::is_directory(localTarget));
+                const bool intoDirectory = !move || (!exactDestination &&
+                    (upload ? files.isRemoteDirectory(remoteTarget) : fs::is_directory(localTarget)));
                 if (!intoDirectory && entries.size() > 1)
                     throw std::runtime_error("Select an existing destination directory for multiple items.");
                 for (const auto &entry : entries) {
@@ -1817,12 +2028,14 @@ private:
                             files.sendTree(local, remote, move);
                         else
                             files.receiveTree(remote, local, entry, move);
+                        ++completedTransferItems;
                     } catch (const std::exception &error) {
                         throw std::runtime_error(displayText(entry.name) + ": " + error.what());
                     }
                 }
             });
-        logLine(transferOperation + " started");
+        for (const auto &item : transferLogItems)
+            logLine("Queued: " + item);
         layoutPanels();
         progressBar->show();
         drawView();
@@ -1834,9 +2047,16 @@ private:
             return;
 
         progressBar->hide();
+        // The worker has finished; count only top-level items that succeeded.
+        for (size_t i = 0; i < completedTransferItems; ++i)
+            logLine(transferLogItems[i] + " completed");
+        if (transferringCutEntries) {
+            consumeCutEntries(completedTransferItems);
+            transferringCutEntries = false;
+        }
+        transferLogItems.clear();
         try {
             transfer.get();
-            logLine(transferOperation + " completed");
         } catch (const std::exception &error) {
             const auto description = transferOperation + " failed: " + error.what();
             if (partial.local.empty() && partial.remote.empty()) {

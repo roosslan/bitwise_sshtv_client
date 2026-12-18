@@ -49,6 +49,17 @@ struct SftpDirectories {
     std::string remote;
 };
 
+enum class ProxyType { http, socks5 };
+
+struct ProxySettings {
+    bool enabled = false;
+    ProxyType type = ProxyType::http;
+    std::string server;
+    int port = 0;
+    std::string username;
+    std::string password;
+};
+
 struct Profile {
     std::string host;
     std::string user;
@@ -59,9 +70,29 @@ struct Profile {
     SftpDirectories sftp;
     SftpDirectories sftpStart;
     ProfileColors colors;
+    ProxySettings proxy;
+    bool saveLogToFile = false;
 };
 
+struct ConsoleGeometry {
+    int columns = 0;
+    int rows = 0;
+    std::optional<int> x;
+    std::optional<int> y;
+};
+
+struct AppState {
+    std::string lastProfile;
+    std::string lastLoadedProfile;
+    std::vector<std::string> profileHistory;
+    Profile lastConnection;
+    ConsoleGeometry console;
+};
+
+AppState loadAppState(const std::filesystem::path &path);
+void saveAppState(const std::filesystem::path &path, const AppState &state);
 void validate(const Profile &profile);
+void validateProxy(const ProxySettings &proxy);
 void validateForwardings(const std::vector<ForwardRule> &rules);
 Profile loadProfile(const std::filesystem::path &path);
 void saveProfile(const std::filesystem::path &path, const Profile &profile);

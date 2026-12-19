@@ -74,6 +74,7 @@ private:
 
 std::deque<std::string> activity;
 size_t logVersion = 0;
+std::ofstream fileLog;
 
 void translateInputClipboardKey(TInputLine &input, TEvent &event)
 {
@@ -178,7 +179,7 @@ private:
     }
 };
 
-std::filesystem::path lastProfileState()
+std::filesystem::path settingsDirectory()
 {
     namespace fs = std::filesystem;
     fs::path directory;
@@ -194,93 +195,203 @@ std::filesystem::path lastProfileState()
     else if (const auto *home = std::getenv("HOME"); home && *home)
         directory = fs::path(home) / ".config";
 #endif
-    return directory.empty() ? fs::path{} : directory / "bitwise-sshtv" / "last-profile";
+    return directory.empty() ? fs::path{} : directory / "bitwise-sshtv";
 }
 
-void writeStateFile(const std::filesystem::path &state, std::string_view content)
+constexpr size_t profileHistoryLimit = 16;
+AppState appState;
+std::filesystem::path appStatePath;
+
+std::filesystem::path executableDirectory()
+{
+#ifdef _WIN32
+    std::wstring path(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length >= path.size())
+        return {};
+    path.resize(length);
+    return std::filesystem::path(path).parent_path();
+#else
+    std::error_code error;
+    const auto path = std::filesystem::read_symlink("/proc/self/exe", error);
+    return error ? std::filesystem::path{} : path.parent_path();
+#endif
+}
+
+void persistAppState()
 {
     namespace fs = std::filesystem;
-    const auto folder = state.parent_path();
-    fs::create_directories(folder);
-    auto staging = folder / ".state-write";
-    for (unsigned index = 1; !fs::create_directory(staging); ++index)
-        staging = folder / (".state-write-" + std::to_string(index));
-    const auto temporary = staging / "path";
-    std::error_code ignored;
+    if (appStatePath.empty())
+        return;
     try {
-        std::ofstream output(temporary, std::ios::binary);
-        output.write(content.data(), static_cast<std::streamsize>(content.size()));
-        output.close();
-        if (!output)
-            throw std::runtime_error("Could not write the settings file.");
-        fs::rename(temporary, state);
-    } catch (...) {
-        fs::remove(temporary, ignored);
-        fs::remove(staging, ignored);
-        throw;
+        fs::create_directories(appStatePath.parent_path());
+        saveAppState(appStatePath, appState);
+    } catch (const fs::filesystem_error &error) {
+        const auto directory = settingsDirectory();
+        const auto fallback = directory / "sshtv.toml";
+        if (directory.empty() || appStatePath == fallback ||
+            (error.code() != std::errc::permission_denied &&
+             error.code() != std::errc::read_only_file_system))
+            throw;
+        fs::create_directories(directory);
+        saveAppState(fallback, appState);
+        appStatePath = fallback;
     }
-    fs::remove(staging, ignored);
+}
+
+void restoreAppState()
+{
+    namespace fs = std::filesystem;
+    const auto directory = settingsDirectory();
+    const auto executable = executableDirectory();
+    const auto portable = executable / "sshtv.toml";
+    const auto fallback = directory / "sshtv.toml";
+    try {
+        appStatePath = executable.empty() ? (directory.empty() ? fs::path{} : fallback) : portable;
+        if (!directory.empty() && (executable.empty() || !fs::exists(portable)) && fs::exists(fallback))
+            appStatePath = fallback;
+        if (!appStatePath.empty() && fs::exists(appStatePath)) {
+            appState = loadAppState(appStatePath);
+            return;
+        }
+    } catch (const std::exception &error) {
+        // Preserve the existing settings if they cannot be read.
+        appStatePath.clear();
+        logLine(std::string("Could not read sshtv.toml: ") + error.what());
+        return;
+    }
+
+    if (directory.empty())
+        return;
+    bool migrated = false;
+    const auto readLegacy = [&directory, &migrated](const char *name) {
+        std::ifstream input(directory / name, std::ios::binary);
+        migrated |= input.is_open();
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    appState.lastProfile = readLegacy("last-profile");
+    appState.lastLoadedProfile = readLegacy("last-loaded-profile");
+    {
+        std::ifstream history(directory / "profile-path-history", std::ios::binary);
+        migrated |= history.is_open();
+        std::string entry;
+        while (appState.profileHistory.size() < profileHistoryLimit && std::getline(history, entry, '\0'))
+            appState.profileHistory.push_back(std::move(entry));
+    }
+    {
+        std::ifstream size(directory / "console-size");
+        migrated |= size.is_open();
+        size >> appState.console.columns >> appState.console.rows;
+    }
+    try {
+        const auto connection = directory / "last-connection.toml";
+        if (fs::exists(connection)) {
+            appState.lastConnection = loadProfile(connection);
+            migrated = true;
+        }
+        if (migrated)
+            persistAppState();
+    } catch (const std::exception &error) {
+        logLine(std::string("Could not migrate application settings: ") + error.what());
+    }
+}
+
+void configureFileLog(bool enabled)
+{
+    if (enabled == fileLog.is_open())
+        return;
+    if (!enabled) {
+        fileLog.close();
+        return;
+    }
+    const auto directory = settingsDirectory();
+    if (directory.empty())
+        throw std::runtime_error("The application settings directory is unavailable.");
+    std::filesystem::create_directories(directory);
+    fileLog.open(directory / "bitwise-sshtv.log", std::ios::binary | std::ios::app);
+    if (!fileLog)
+        throw std::runtime_error("Could not open bitwise-sshtv.log for writing.");
 }
 
 #ifdef _WIN32
-bool hasClassicConsole()
+HWND classicConsole()
 {
     const HWND window = GetConsoleWindow();
-    return window && IsWindowVisible(window);
+    return window && IsWindowVisible(window) && !IsIconic(window) && !IsZoomed(window) ? window : nullptr;
 }
 
-void restoreConsoleSize()
+void restoreConsoleGeometry()
 {
-    const auto state = lastProfileState();
-    if (state.empty() || !hasClassicConsole())
+    const auto window = classicConsole();
+    if (!window)
         return;
 
-    std::ifstream input(state.parent_path() / "console-size");
-    int columns, rows;
-    if (!(input >> columns >> rows) || columns <= 0 || rows <= 0)
-        return;
-
-    const HANDLE output = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                      OPEN_EXISTING, 0, nullptr);
-    if (output == INVALID_HANDLE_VALUE)
-        return;
-
-    CONSOLE_SCREEN_BUFFER_INFO info{};
-    const COORD limit = GetLargestConsoleWindowSize(output);
-    if (limit.X > 0 && limit.Y > 0 && GetConsoleScreenBufferInfo(output, &info)) {
-        const auto width = static_cast<SHORT>(std::min<int>(columns, limit.X));
-        const auto height = static_cast<SHORT>(std::min<int>(rows, limit.Y));
-        const COORD buffer{std::max(info.dwSize.X, width), std::max(info.dwSize.Y, height)};
-        if ((buffer.X == info.dwSize.X && buffer.Y == info.dwSize.Y) ||
-            SetConsoleScreenBufferSize(output, buffer)) {
-            const auto left = std::min<int>(info.srWindow.Left, buffer.X - width);
-            const auto top = std::min<int>(info.srWindow.Top, buffer.Y - height);
-            const SMALL_RECT window{static_cast<SHORT>(left), static_cast<SHORT>(top),
-                                    static_cast<SHORT>(left + width - 1),
-                                    static_cast<SHORT>(top + height - 1)};
-            SetConsoleWindowInfo(output, TRUE, &window);
+    const auto &geometry = appState.console;
+    const int columns = geometry.columns;
+    const int rows = geometry.rows;
+    if (columns > 0 && rows > 0) {
+        const HANDLE output = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                          OPEN_EXISTING, 0, nullptr);
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        const COORD limit = output != INVALID_HANDLE_VALUE ? GetLargestConsoleWindowSize(output) : COORD{};
+        if (output != INVALID_HANDLE_VALUE && limit.X > 0 && limit.Y > 0 &&
+            GetConsoleScreenBufferInfo(output, &info)) {
+            const auto width = static_cast<SHORT>(std::min<int>(columns, limit.X));
+            const auto height = static_cast<SHORT>(std::min<int>(rows, limit.Y));
+            const COORD buffer{std::max(info.dwSize.X, width), std::max(info.dwSize.Y, height)};
+            if ((buffer.X == info.dwSize.X && buffer.Y == info.dwSize.Y) ||
+                SetConsoleScreenBufferSize(output, buffer)) {
+                const auto left = std::min<int>(info.srWindow.Left, buffer.X - width);
+                const auto top = std::min<int>(info.srWindow.Top, buffer.Y - height);
+                const SMALL_RECT window{static_cast<SHORT>(left), static_cast<SHORT>(top),
+                                        static_cast<SHORT>(left + width - 1),
+                                        static_cast<SHORT>(top + height - 1)};
+                SetConsoleWindowInfo(output, TRUE, &window);
+            }
         }
+        if (output != INVALID_HANDLE_VALUE)
+            CloseHandle(output);
     }
-    CloseHandle(output);
+
+    RECT rect{};
+    if (!geometry.x || !geometry.y || !GetWindowRect(window, &rect))
+        return;
+    const POINT point{*geometry.x, *geometry.y};
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &monitor))
+        return;
+    const auto &work = monitor.rcWork;
+    const auto x = std::clamp(point.x, work.left, std::max(work.left, work.right - (rect.right - rect.left)));
+    const auto y = std::clamp(point.y, work.top, std::max(work.top, work.bottom - (rect.bottom - rect.top)));
+    SetWindowPos(window, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-void rememberConsoleSize(TPoint size)
+void rememberConsoleGeometry(TPoint size, bool force = false)
 {
-    if (size.x <= 0 || size.y <= 0 || !hasClassicConsole())
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point next;
+    const auto now = Clock::now();
+    if (!force && now < next)
         return;
+    next = now + std::chrono::milliseconds(400);
+
+    const auto window = classicConsole();
+    RECT rect{};
+    if (!window || size.x <= 0 || size.y <= 0 || !GetWindowRect(window, &rect))
+        return;
+    auto &saved = appState.console;
+    if (saved.columns == size.x && saved.rows == size.y && saved.x == rect.left && saved.y == rect.top)
+        return;
+    saved = {size.x, size.y, static_cast<int>(rect.left), static_cast<int>(rect.top)};
     try {
-        const auto state = lastProfileState();
-        if (!state.empty())
-            writeStateFile(state.parent_path() / "console-size",
-                           std::to_string(size.x) + " " + std::to_string(size.y) + "\n");
-    } catch (const std::exception &) {
-        // A settings write failure should not interrupt the console session.
+        persistAppState();
+    } catch (const std::exception &error) {
+        logLine(std::string("Could not save console geometry: ") + error.what());
     }
 }
 #endif
 
-constexpr size_t profileHistoryLimit = 16;
 constexpr ushort cmProfileHistory = 149;
 
 class ProfileHistoryList : public TListViewer {
@@ -393,6 +504,13 @@ class ClipboardLine : public TInputLine {
 public:
     using TInputLine::TInputLine;
 
+    TPalette &getPalette() const override
+    {
+        // Use the dialog's disabled-button color for inactive input fields.
+        static TPalette disabled("\x0D\x0D\x0D\x0D", 4);
+        return state & sfDisabled ? disabled : TInputLine::getPalette();
+    }
+
     void handleEvent(TEvent &event) override
     {
         translateInputClipboardKey(*this, event);
@@ -427,9 +545,65 @@ public:
     }
 };
 
+#ifdef _WIN32
+constexpr ushort cmCapsLockChanged = 158;
+
+struct CapsLockUpdate {
+    const TView *field;
+    bool enabled;
+};
+
+class CapsLockHint : public TStaticText {
+public:
+    CapsLockHint(TRect bounds, const TView *field) :
+        TStaticText(bounds, "Caps Lock is on"), field(field)
+    {
+        eventMask |= evBroadcast;
+        hide();
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        if (event.what != evBroadcast || event.message.command != cmCapsLockChanged)
+            return;
+        const auto &update = *static_cast<const CapsLockUpdate *>(event.message.infoPtr);
+        if (update.field == field)
+            setState(sfVisible, Boolean(update.enabled));
+    }
+
+    TColorAttr mapColor(uchar index) override
+    {
+        const auto color = TStaticText::mapColor(index);
+        return TColorAttr(TColorRGB(0xB00000), color.getBackground());
+    }
+
+private:
+    const TView *field;
+};
+#endif
+
 class PasswordLine : public ClipboardLine {
 public:
     using ClipboardLine::ClipboardLine;
+
+#ifdef _WIN32
+    void refreshCapsLock()
+    {
+        const bool enabled = (state & sfFocused) && (GetKeyState(VK_CAPITAL) & 1);
+        if (capsLock != enabled) {
+            capsLock = enabled;
+            CapsLockUpdate update{this, enabled};
+            message(owner, evBroadcast, cmCapsLockChanged, &update);
+        }
+    }
+
+    void setState(ushort flags, Boolean enabled) override
+    {
+        ClipboardLine::setState(flags, enabled);
+        if (flags & sfFocused)
+            refreshCapsLock();
+    }
+#endif
 
     void draw() override
     {
@@ -456,6 +630,11 @@ public:
     }
 
     ~PasswordLine() override { std::fill_n(data, maxLen + 1, '\0'); }
+
+private:
+#ifdef _WIN32
+    bool capsLock = false;
+#endif
 };
 
 } // namespace
@@ -468,6 +647,10 @@ TInputLine *addField(TDialog &dialog, int row, const char *label, int limit,
     std::string padded(static_cast<size_t>(limit) + 1, '\0');
     initial.copy(padded.data(), limit);
     input->setData(padded.data());
+#ifdef _WIN32
+    if (password)
+        dialog.insert(new CapsLockHint(TRect(bounds.a.x, row + 1, bounds.b.x, row + 2), input));
+#endif
     dialog.insert(input);
     if (label)
         dialog.insert(new TLabel(TRect(2, row, 15, row + 1), label, input));
@@ -502,8 +685,19 @@ TMenuItem &editMenuItems()
 
 class ProfileMenuBar : public TMenuBar {
 public:
-    ProfileMenuBar(const TRect &bounds, TSubMenu &menu, TMenuItem &edit, TMenuItem &last) :
-        TMenuBar(bounds, menu), edit(&edit), last(&last) {}
+    ProfileMenuBar(const TRect &bounds, TSubMenu &menu, TMenuItem &edit, TMenuItem &saveLog, TMenuItem &last) :
+        TMenuBar(bounds, menu), edit(&edit), saveLog(&saveLog), last(&last) {}
+
+    static constexpr const char *saveLogLabel(bool enabled)
+    {
+        return enabled ? "[x] ~S~ave log to file" : "[ ] ~S~ave log to file";
+    }
+
+    void setSaveLogChecked(bool checked)
+    {
+        delete[] saveLog->name;
+        saveLog->name = newStr(saveLogLabel(checked));
+    }
 
     bool opensEditMenu(const TEvent &event)
     {
@@ -557,6 +751,7 @@ public:
 
 private:
     TMenuItem *edit;
+    TMenuItem *saveLog;
     TMenuItem *last;
     std::string profileName;
 };
@@ -606,13 +801,9 @@ public:
 
     void getEvent(TEvent &event) override
     {
-#ifdef _WIN32
-        const auto previous = size;
-#endif
         TApplication::getEvent(event);
 #ifdef _WIN32
-        if (previous != size)
-            rememberConsoleSize(size);
+        rememberConsoleGeometry(size);
 #endif
         if (dialogEditOpen || (menuBar->state & sfModal))
             return;
@@ -620,6 +811,10 @@ public:
         TView *focused = deskTop->current;
         while (auto *group = dynamic_cast<TGroup *>(focused))
             focused = group->current;
+#ifdef _WIN32
+        if (auto *password = dynamic_cast<PasswordLine *>(focused))
+            password->refreshCapsLock();
+#endif
         auto *input = dynamic_cast<TInputLine *>(focused);
         updateEditCommands(focused, input);
 
@@ -686,8 +881,20 @@ public:
                     break;
                 }
                 case cmLog: showLog(); break;
+                case cmSaveLogToFile: {
+                    const bool enabled = !profile.saveLogToFile;
+                    configureFileLog(enabled);
+                    profile.saveLogToFile = enabled;
+                    static_cast<ProfileMenuBar *>(menuBar)->setSaveLogChecked(enabled);
+                    persistOptions();
+                    break;
+                }
                 case cmColors: colors(); break;
                 case cmFileManagerOptions: editFileManagerOptions(); break;
+                case cmProxyOptions:
+                    if (editProxy(profile.proxy))
+                        persistOptions();
+                    break;
                 case cmLicense: showLicense(); break;
                 case cmAbout: {
                     auto dialog = makeDialog(55, 9, "About");
@@ -772,9 +979,12 @@ private:
             + newLine()
             + *new TMenuItem("E~x~it", cmQuit, kbAltX, hcNoContext, "Alt-X");
         auto &edit = *new TSubMenu("~E~dit", kbAltE) + editMenuItems();
+        auto &saveLog = *new TMenuItem(ProfileMenuBar::saveLogLabel(false), cmSaveLogToFile, kbNoKey);
         auto &options = *new TSubMenu("~O~ptions", kbAltO)
             + *new TMenuItem("~C~olors", cmColors, kbNoKey)
             + *new TMenuItem("~F~ile manager...", cmFileManagerOptions, kbNoKey)
+            + *new TMenuItem("~P~roxy...", cmProxyOptions, kbNoKey)
+            + saveLog
             + newLine()
             + *new TMenuItem("~K~ey exchange", cmKeyExchange, kbNoKey)
             + *new TMenuItem("~H~ost key", cmHostKey, kbNoKey)
@@ -784,7 +994,7 @@ private:
         auto &help = *new TSubMenu("~H~elp", kbAltH)
             + *new TMenuItem("~L~icense...", cmLicense, kbNoKey)
             + *new TMenuItem("~A~bout...", cmAbout, kbNoKey);
-        return new ProfileMenuBar(rect, session + edit + options + help, edit, help);
+        return new ProfileMenuBar(rect, session + edit + options + help, edit, saveLog, help);
     }
 
     static TStatusLine *initStatus(TRect rect)
@@ -942,12 +1152,12 @@ private:
                     profilePath = path;
                     lastLoadedProfilePath = path;
                     restoreNamedProfile = true;
+                    restoreFileLogging();
                     applyProfileColors();
                     updateProfileName();
-                    rememberLastProfile();
-                    rememberLoadedProfile();
                     addProfilePath(path);
-                    logLine("Loaded profile for " + profile.host);
+                    rememberLastProfile();
+                    logLine("Loaded profile for " + profile.host + " (" + path.filename().u8string() + ")");
                     startConnection(ConnectionMode::terminal);
                 }
                 return;
@@ -959,83 +1169,51 @@ private:
 
     void restoreLastProfile()
     {
-        try {
-            const auto state = lastProfileState();
-            if (state.empty())
+        lastLoadedProfilePath = std::filesystem::u8path(appState.lastLoadedProfile);
+        if (!appState.lastProfile.empty()) {
+            try {
+                const auto path = std::filesystem::u8path(appState.lastProfile);
+                profile = loadProfile(path);
+                profilePath = path;
+                if (lastLoadedProfilePath.empty())
+                    lastLoadedProfilePath = path;
+                restoreNamedProfile = true;
+                restoreFileLogging();
+                logLine("Restored last profile for " + profile.host + " (" + path.filename().u8string() + ")");
                 return;
-            std::ifstream loaded(state.parent_path() / "last-loaded-profile", std::ios::binary);
-            const std::string previous{std::istreambuf_iterator<char>(loaded), {}};
-            if (!previous.empty())
-                lastLoadedProfilePath = std::filesystem::u8path(previous);
-            std::ifstream input(state, std::ios::binary);
-            const std::string saved{std::istreambuf_iterator<char>(input), {}};
-            if (!saved.empty()) {
-                try {
-                    const auto path = std::filesystem::u8path(saved);
-                    profile = loadProfile(path);
-                    profilePath = path;
-                    if (lastLoadedProfilePath.empty())
-                        lastLoadedProfilePath = path;
-                    restoreNamedProfile = true;
-                    logLine("Restored last profile for " + profile.host);
-                    return;
-                } catch (const std::exception &error) {
-                    logLine(std::string("Could not restore the last profile: ") + error.what());
-                }
+            } catch (const std::exception &error) {
+                logLine(std::string("Could not restore the last profile: ") + error.what());
             }
-
-            const auto fallback = state.parent_path() / "last-connection.toml";
-            if (std::filesystem::exists(fallback)) {
-                profile = loadProfile(fallback);
-                logLine("Restored last connection fields for " + profile.host);
-            }
-        } catch (const std::exception &error) {
-            logLine(std::string("Could not restore connection fields: ") + error.what());
         }
+        profile = appState.lastConnection;
+        if (!profile.host.empty())
+            logLine("Restored last connection fields for " + profile.host);
     }
 
     void rememberLastProfile(bool useNamedProfile = true)
     {
+        appState.lastConnection.host = profile.host;
+        appState.lastConnection.user = profile.user;
+        appState.lastConnection.port = profile.port;
+        appState.lastConnection.identity = profile.identity;
+        appState.lastProfile = useNamedProfile ? profilePath.u8string() : std::string{};
+        appState.lastLoadedProfile = lastLoadedProfilePath.u8string();
+        appState.profileHistory = profilePaths;
         try {
-            const auto state = lastProfileState();
-            if (state.empty())
-                return;
-            const auto folder = state.parent_path();
-            std::filesystem::create_directories(folder);
-            Profile connectionFields;
-            connectionFields.host = profile.host;
-            connectionFields.user = profile.user;
-            connectionFields.port = profile.port;
-            connectionFields.identity = profile.identity;
-            saveProfile(folder / "last-connection.toml", connectionFields);
-            writeStateFile(state, useNamedProfile ? profilePath.u8string() : std::string{});
+            persistAppState();
         } catch (const std::exception &error) {
-            logLine(std::string("Could not remember the last profile: ") + error.what());
-        }
-    }
-
-    void rememberLoadedProfile()
-    {
-        try {
-            const auto state = lastProfileState();
-            if (!state.empty())
-                writeStateFile(state.parent_path() / "last-loaded-profile", lastLoadedProfilePath.u8string());
-        } catch (const std::exception &error) {
-            logLine(std::string("Could not remember the loaded profile: ") + error.what());
+            logLine(std::string("Could not save sshtv.toml: ") + error.what());
         }
     }
 
     void restoreProfilePaths()
     {
-        const auto state = lastProfileState();
-        if (!state.empty()) {
-            std::ifstream input(state.parent_path() / "profile-path-history", std::ios::binary);
-            std::string path;
-            while (profilePaths.size() < profileHistoryLimit && std::getline(input, path, '\0')) {
-                if (!path.empty() && path.size() <= 1023 &&
-                    std::find(profilePaths.begin(), profilePaths.end(), path) == profilePaths.end())
-                    profilePaths.push_back(std::move(path));
-            }
+        for (const auto &path : appState.profileHistory) {
+            if (profilePaths.size() >= profileHistoryLimit)
+                break;
+            if (!path.empty() && path.size() <= 1023 &&
+                std::find(profilePaths.begin(), profilePaths.end(), path) == profilePaths.end())
+                profilePaths.push_back(path);
         }
         if (profilePaths.empty()) {
             if (!lastLoadedProfilePath.empty())
@@ -1054,19 +1232,6 @@ private:
         profilePaths.insert(profilePaths.begin(), value);
         if (profilePaths.size() > profileHistoryLimit)
             profilePaths.pop_back();
-        try {
-            const auto state = lastProfileState();
-            if (!state.empty()) {
-                std::string history;
-                for (const auto &entry : profilePaths) {
-                    history += entry;
-                    history += '\0';
-                }
-                writeStateFile(state.parent_path() / "profile-path-history", history);
-            }
-        } catch (const std::exception &error) {
-            logLine(std::string("Could not save the profile path history: ") + error.what());
-        }
     }
 
     void chooseProfilePath(TInputLine &file)
@@ -1090,6 +1255,9 @@ private:
 
     void writeProfile(const std::filesystem::path &path)
     {
+        std::error_code error;
+        if (path == appStatePath || std::filesystem::equivalent(path, appStatePath, error))
+            throw std::runtime_error("Choose a different name. sshtv.toml stores application settings.");
         saveProfile(path, profile);
         for (const auto &item : connections) {
             if (auto connection = item.lock(); connection && sameServer(connection->profile, profile) &&
@@ -1099,8 +1267,8 @@ private:
         profilePath = path;
         restoreNamedProfile = true;
         updateProfileName();
-        rememberLastProfile();
         addProfilePath(path);
+        rememberLastProfile();
         logLine("Saved profile for " + profile.host);
         messageBox("Profile saved.", mfInformation | mfOKButton);
     }
@@ -1391,8 +1559,7 @@ private:
             }
             std::error_code error;
             if (!std::filesystem::is_regular_file(path, error))
-                showError("Private key file could not be found or accessed:\n" +
-                          identity + "\nContinue with SSH sign-in.");
+                showError("Private key file could not be found or accessed. Continue with SSH sign-in.");
         }
         return authenticateWithPrompts(session, savedPassword);
     }
@@ -1556,6 +1723,16 @@ private:
         redraw();
     }
 
+    void restoreFileLogging()
+    {
+        static_cast<ProfileMenuBar *>(menuBar)->setSaveLogChecked(profile.saveLogToFile);
+        try {
+            configureFileLog(profile.saveLogToFile);
+        } catch (const std::exception &error) {
+            logLine(error.what());
+        }
+    }
+
     void persistOptions()
     {
         if (restoreNamedProfile && !profilePath.empty())
@@ -1651,6 +1828,13 @@ void logLine(const std::string &text)
         activity.pop_front();
     activity.push_back(displayText(text));
     ++logVersion;
+    if (fileLog.is_open()) {
+        fileLog << activity.back() << '\n' << std::flush;
+        if (!fileLog) {
+            fileLog.close();
+            logLine("Could not write to bitwise-sshtv.log.");
+        }
+    }
 }
 
 void showError(const std::string &text)
@@ -1666,11 +1850,12 @@ bool confirm(const std::string &text)
 
 int main()
 {
+    restoreAppState();
 #ifdef _WIN32
     if (std::getenv("WT_SESSION") && !std::getenv("COLORTERM"))
         _putenv_s("COLORTERM", "truecolor");
     const ConsoleGreen consoleGreen;
-    restoreConsoleSize();
+    restoreConsoleGeometry();
 #endif
     if (ssh_init() != SSH_OK)
         return 1;
@@ -1678,7 +1863,7 @@ int main()
         ClientApplication app;
         app.run();
 #ifdef _WIN32
-        rememberConsoleSize(app.size);
+        rememberConsoleGeometry(app.size, true);
 #endif
     }
     ssh_finalize();

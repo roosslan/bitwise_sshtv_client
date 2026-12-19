@@ -176,35 +176,73 @@ std::string endpoints(const ForwardRule &rule)
         endpoint(rule.listenHost, rule.listenPort) + " -> " + endpoint(rule.targetHost, rule.targetPort);
 }
 
-class DirectionCombo : public TButton {
+class SettingsCombo : public TButton {
 public:
-    explicit DirectionCombo(ForwardDirection direction) :
-        TButton(TRect(16, 2, 39, 4), caption(direction), cmValid, bfNormal), selected(direction)
+    SettingsCombo(TRect bounds, std::array<const char *, 2> names, size_t selected) :
+        TButton(bounds, caption(names[selected]), cmValid, bfNormal), names(names), selected(selected)
     {}
 
-    ForwardDirection value() const { return selected; }
+    size_t value() const { return selected; }
 
     void press() override
     {
-        constexpr ushort server = 147;
-        constexpr ushort client = 148;
-        auto &choices = *new TMenuItem("Server2client", server, kbNoKey) +
-                        *new TMenuItem("Client2server", client, kbNoKey);
+        constexpr ushort first = 147;
+        constexpr ushort second = 148;
+        auto &choices = *new TMenuItem(names[0], first, kbNoKey) +
+                        *new TMenuItem(names[1], second, kbNoKey);
         const auto choice = popupMenu(makeGlobal(TPoint{0, size.y}), choices);
-        if (choice == server || choice == client) {
-            selected = choice == server ? ForwardDirection::serverToClient : ForwardDirection::clientToServer;
+        if (choice == first || choice == second) {
+            selected = choice == first ? 0 : 1;
             delete[] title;
-            title = newStr(caption(selected));
+            title = newStr(caption(names[selected]));
             drawView();
         }
     }
 
 private:
-    ForwardDirection selected;
+    std::array<const char *, 2> names;
+    size_t selected;
 
-    static const char *caption(ForwardDirection direction)
+    static std::string caption(const char *name)
     {
-        return direction == ForwardDirection::serverToClient ? "Server2client ▾" : "Client2server ▾";
+        return std::string(name) + " ▾";
+    }
+};
+
+class ProxyToggle : public TCheckBoxes {
+public:
+    ProxyToggle(bool enabled) :
+        TCheckBoxes(TRect(2, 2, 24, 3), new TSItem("~U~se proxy", nullptr))
+    {
+        value = enabled;
+    }
+
+    void setFields(std::array<TView *, 5> fields)
+    {
+        this->fields = fields;
+        refreshFields();
+    }
+
+    void press(int item) override
+    {
+        TCheckBoxes::press(item);
+        refreshFields();
+    }
+
+private:
+    std::array<TView *, 5> fields{};
+
+    void refreshFields()
+    {
+        const auto enabled = mark(0);
+        for (auto *field : fields) {
+            if (enabled)
+                field->options |= ofSelectable;
+            else
+                field->options &= ~ofSelectable;
+            field->setState(sfDisabled, Boolean(!enabled));
+            field->drawView();
+        }
     }
 };
 
@@ -266,7 +304,8 @@ private:
         const bool add = index == rules.size();
         const auto original = add ? ForwardRule{} : rules[index];
         auto dialog = makeDialog(65, 16, "Port forwarding rule");
-        auto *direction = new DirectionCombo(original.direction);
+        auto *direction = new SettingsCombo(TRect(16, 2, 39, 4), {"Server2client", "Client2server"},
+                                            original.direction == ForwardDirection::serverToClient ? 0 : 1);
         dialog->insert(direction);
         dialog->insert(new TLabel(TRect(2, 2, 15, 3), "~D~irection", direction));
         auto *listenHost = addField(*dialog, 4, "~L~isten address", 255, original.listenHost);
@@ -283,7 +322,7 @@ private:
                 if (add)
                     updated.emplace_back();
                 updated[index] = {
-                    direction->value(),
+                    direction->value() == 0 ? ForwardDirection::serverToClient : ForwardDirection::clientToServer,
                     listenHost->data, parsePort(listenPort->data),
                     targetHost->data, parsePort(targetPort->data)
                 };
@@ -298,6 +337,41 @@ private:
 };
 
 } // namespace
+
+bool editProxy(ProxySettings &proxy)
+{
+    auto dialog = makeDialog(65, 17, "Proxy");
+    auto *toggle = new ProxyToggle(proxy.enabled);
+    dialog->insert(toggle);
+    auto *type = new SettingsCombo(TRect(16, 4, 33, 6), {"HTTP", "SOCKS5"},
+                                   proxy.type == ProxyType::http ? 0 : 1);
+    dialog->insert(type);
+    dialog->insert(new TLabel(TRect(2, 4, 15, 5), "Proxy ~t~ype", type));
+    auto *server = addField(*dialog, 6, "~S~erver", 255, proxy.server);
+    auto *port = addField(*dialog, 8, "P~o~rt", 5, proxy.port ? std::to_string(proxy.port) : "");
+    auto *username = addField(*dialog, 10, "User~n~ame", 511, proxy.username);
+    auto *password = addField(*dialog, 12, "~P~assword", 511, proxy.password, true);
+    addButtons(*dialog, "OK");
+    toggle->setFields({type, server, port, username, password});
+    toggle->select();
+    while (TProgram::deskTop->execView(dialog.get()) == cmOK) {
+        try {
+            const auto number = parsePort(port->data);
+            if (*port->data && (number < 1 || number > 65535))
+                throw std::runtime_error("Enter a proxy port from 1 to 65535.");
+            ProxySettings edited{
+                toggle->mark(0) != False, type->value() == 0 ? ProxyType::http : ProxyType::socks5,
+                server->data, number, username->data, password->data
+            };
+            validateProxy(edited);
+            proxy = std::move(edited);
+            return true;
+        } catch (const std::exception &error) {
+            showError(error.what());
+        }
+    }
+    return false;
+}
 
 void editAlgorithms(AlgorithmGroup group, std::vector<std::string> &selection)
 {

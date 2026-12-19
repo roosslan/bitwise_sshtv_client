@@ -25,6 +25,21 @@ bool validAddress(std::string_view host)
 
 } // namespace
 
+void validateProxy(const ProxySettings &proxy)
+{
+    if (!proxy.enabled)
+        return;
+    if (!validAddress(proxy.server) || !validPort(proxy.port))
+        throw std::runtime_error("Enter a proxy server and port from 1 to 65535.");
+    if (proxy.username.empty() && !proxy.password.empty())
+        throw std::runtime_error("Enter a proxy username when using a password.");
+    if (proxy.type == ProxyType::http && proxy.username.find(':') != std::string::npos)
+        throw std::runtime_error("An HTTP proxy username cannot contain a colon.");
+    if (proxy.type == ProxyType::socks5 && !proxy.username.empty() &&
+        (proxy.username.size() > 255 || proxy.password.empty() || proxy.password.size() > 255))
+        throw std::runtime_error("SOCKS5 requires a username and password of 1 to 255 bytes each.");
+}
+
 void validateForwardings(const std::vector<ForwardRule> &rules)
 {
     std::set<int> serverPorts;
@@ -55,6 +70,7 @@ void validate(const Profile &profile)
         profile.identity.find('\0') != std::string::npos)
         throw std::runtime_error("The profile contains an invalid host, user or key path.");
     validateForwardings(profile.tunnels);
+    validateProxy(profile.proxy);
 }
 
 Profile loadProfile(const std::filesystem::path &path)
@@ -68,6 +84,33 @@ Profile loadProfile(const std::filesystem::path &path)
         throw std::runtime_error("The TOML profile requires a port from 1 to 65535.");
     Profile profile{doc["host"].value_or(""), doc["user"].value_or(""),
                     doc["identity"].value_or(""), static_cast<int>(*port)};
+    if (const auto setting = doc["save_log_to_file"]) {
+        const auto value = setting.value<bool>();
+        if (!value)
+            throw std::runtime_error("save_log_to_file must be a TOML boolean.");
+        profile.saveLogToFile = *value;
+    }
+    if (const auto *proxy = doc["proxy"].as_table()) {
+        const auto enabled = (*proxy)["enabled"].value<bool>();
+        const auto type = (*proxy)["type"].value_or(std::string_view{"HTTP"});
+        const auto port = (*proxy)["port"].value<int64_t>();
+        if (((*proxy).contains("enabled") && !enabled) ||
+            ((*proxy).contains("type") && !(*proxy)["type"].is_string()) ||
+            (type != "HTTP" && type != "SOCKS5") ||
+            ((*proxy).contains("port") && (!port || *port < 0 || *port > 65535)))
+            throw std::runtime_error("Invalid proxy settings in the TOML profile.");
+        profile.proxy = {
+            enabled.value_or(false), type == "SOCKS5" ? ProxyType::socks5 : ProxyType::http,
+            (*proxy)["server"].value_or(""), static_cast<int>(port.value_or(0)),
+            (*proxy)["username"].value_or(""), (*proxy)["password"].value_or("")
+        };
+        for (const auto *key : {"server", "username", "password"}) {
+            if (proxy->contains(key) && !(*proxy)[key].is_string())
+                throw std::runtime_error("Proxy server, username and password must be TOML strings.");
+        }
+    } else if (doc.contains("proxy")) {
+        throw std::runtime_error("The proxy section must be a TOML table.");
+    }
     if (const auto *algorithms = doc["algorithms"].as_table()) {
         for (size_t group = 0; group < algorithmFields.size(); ++group) {
             const auto entry = (*algorithms)[algorithmFields[group]];
@@ -148,6 +191,23 @@ void setSftpDirectories(toml::table &doc, const SftpDirectories &directories)
 
 void setProfileOptions(toml::table &doc, const Profile &profile)
 {
+    if (profile.saveLogToFile || doc.contains("save_log_to_file"))
+        doc.insert_or_assign("save_log_to_file", profile.saveLogToFile);
+    const auto &proxy = profile.proxy;
+    if (doc.contains("proxy") || proxy.enabled || proxy.type != ProxyType::http ||
+        proxy.port || !proxy.server.empty() || !proxy.username.empty() || !proxy.password.empty()) {
+        if (!doc.contains("proxy"))
+            doc.insert("proxy", toml::table{});
+        auto *table = doc["proxy"].as_table();
+        if (!table)
+            throw std::runtime_error("The proxy section must be a TOML table.");
+        table->insert_or_assign("enabled", proxy.enabled);
+        table->insert_or_assign("type", proxy.type == ProxyType::http ? "HTTP" : "SOCKS5");
+        table->insert_or_assign("server", proxy.server);
+        table->insert_or_assign("port", proxy.port);
+        table->insert_or_assign("username", proxy.username);
+        table->insert_or_assign("password", proxy.password);
+    }
     if (!profile.sftpStart.local.empty() || !profile.sftpStart.remote.empty()) {
         if (!doc.contains("sftp"))
             doc.insert("sftp", toml::table{});
@@ -205,11 +265,20 @@ void writeProfileDocument(const std::filesystem::path &path, const toml::table &
     const auto temporary = staging / "profile.toml";
     std::error_code ignored;
     try {
+#ifndef _WIN32
+        const auto password = doc["proxy"]["password"].value_or(std::string_view{});
+        if (!password.empty())
+            fs::permissions(staging, fs::perms::owner_all);
+#endif
         std::ofstream output(temporary, std::ios::binary);
         output << doc << '\n';
         output.close();
         if (!output)
             throw std::runtime_error("Could not write the profile.");
+#ifndef _WIN32
+        if (!password.empty())
+            fs::permissions(temporary, fs::perms::owner_read | fs::perms::owner_write);
+#endif
         fs::rename(temporary, path);
     } catch (...) {
         fs::remove(temporary, ignored);
@@ -220,6 +289,59 @@ void writeProfileDocument(const std::filesystem::path &path, const toml::table &
 }
 
 } // namespace
+
+AppState loadAppState(const std::filesystem::path &path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("Cannot open sshtv.toml.");
+    const auto doc = toml::parse(input);
+    AppState state;
+    state.lastProfile = doc["last_profile"].value_or("");
+    state.lastLoadedProfile = doc["last_loaded_profile"].value_or("");
+    if (const auto *paths = doc["profile_history"].as_array()) {
+        for (const auto &item : *paths)
+            if (const auto value = item.value<std::string>(); value && !value->empty())
+                state.profileHistory.push_back(*value);
+    }
+    const auto last = doc["last_connection"];
+    state.lastConnection.host = last["host"].value_or("");
+    state.lastConnection.user = last["user"].value_or("");
+    state.lastConnection.identity = last["identity"].value_or("");
+    state.lastConnection.port = last["port"].value_or(22);
+    if (!validPort(state.lastConnection.port))
+        state.lastConnection.port = 22;
+    const auto console = doc["console"];
+    state.console.columns = console["columns"].value_or(0);
+    state.console.rows = console["rows"].value_or(0);
+    state.console.x = console["x"].value<int>();
+    state.console.y = console["y"].value<int>();
+    return state;
+}
+
+void saveAppState(const std::filesystem::path &path, const AppState &state)
+{
+    toml::array history;
+    for (const auto &entry : state.profileHistory)
+        history.push_back(entry);
+    const auto &last = state.lastConnection;
+    const auto &geometry = state.console;
+    toml::table console{{"columns", geometry.columns}, {"rows", geometry.rows}};
+    if (geometry.x && geometry.y) {
+        console.insert("x", *geometry.x);
+        console.insert("y", *geometry.y);
+    }
+    toml::table doc{
+        {"last_profile", state.lastProfile},
+        {"last_loaded_profile", state.lastLoadedProfile},
+        {"profile_history", std::move(history)},
+        {"last_connection", toml::table{
+            {"host", last.host}, {"user", last.user}, {"port", last.port}, {"identity", last.identity}
+        }},
+        {"console", std::move(console)}
+    };
+    writeProfileDocument(path, doc);
+}
 
 void saveProfile(const std::filesystem::path &path, const Profile &profile)
 {

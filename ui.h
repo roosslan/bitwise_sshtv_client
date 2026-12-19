@@ -3,6 +3,8 @@
 #define Uses_MsgBox
 #define Uses_TApplication
 #define Uses_TButton
+#define Uses_TCheckBoxes
+#define Uses_TSItem
 #define Uses_TColorDialog
 #define Uses_TColorGroup
 #define Uses_TColorItem
@@ -70,6 +72,8 @@ constexpr ushort cmQueryFileTransfer = 151;
 constexpr ushort cmCancelFileTransfers = 152;
 constexpr ushort cmFileManagerOptions = 153;
 constexpr ushort cmSelectAllText = 154;
+constexpr ushort cmProxyOptions = 155;
+constexpr ushort cmSaveLogToFile = 157;
 constexpr ushort fileContext = 107;
 constexpr ushort forwardingContext = 109;
 constexpr ushort terminalContext = 108;
@@ -98,6 +102,7 @@ void addButtons(TDialog &dialog, const char *primary);
 Dialog makeDialog(int width, int height, const char *title);
 void editAlgorithms(AlgorithmGroup group, std::vector<std::string> &selection);
 bool editForwardings(std::vector<ForwardRule> &rules);
+bool editProxy(ProxySettings &proxy);
 TWindow *createForwardingWindow(TRect bounds, Session session, std::vector<ForwardRule> rules);
 class BlueWindow : public TWindow {
 public:

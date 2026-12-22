@@ -1,3 +1,4 @@
+#define Uses_TText
 #include "ui.h"
 #include "trash.h"
 
@@ -44,6 +45,126 @@ struct Entry {
     std::optional<uintmax_t> bytes;
     std::optional<std::time_t> modified;
 };
+
+#ifdef _WIN32
+struct LocalDrive {
+    fs::path root;
+    std::string description;
+};
+
+std::vector<LocalDrive> listLocalDrives(const fs::path &currentDrive)
+{
+    const DWORD mask = GetLogicalDrives();
+    if (!mask)
+        throw std::runtime_error("Could not list Windows drives.");
+
+    struct ErrorMode {
+        DWORD previous = 0;
+        bool changed = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &previous) != 0;
+        ~ErrorMode() { if (changed) SetThreadErrorMode(previous, nullptr); }
+    } errorMode;
+
+    std::vector<LocalDrive> drives;
+    for (unsigned index = 0; index < 26; ++index) {
+        if (!(mask & (DWORD{1} << index)))
+            continue;
+        const wchar_t root[]{static_cast<wchar_t>(L'A' + index), L':', L'\\', L'\0'};
+        const auto driveName = fs::path(root).root_name();
+        const auto type = GetDriveTypeW(root);
+        const char *kind = "Unknown";
+        switch (type) {
+            case DRIVE_FIXED: kind = "Hard disk"; break;
+            case DRIVE_REMOVABLE: kind = "Removable"; break;
+            case DRIVE_REMOTE: kind = "Network"; break;
+            case DRIVE_CDROM: kind = "Optical"; break;
+            case DRIVE_RAMDISK: kind = "RAM disk"; break;
+        }
+
+        wchar_t label[MAX_PATH + 1]{};
+        wchar_t filesystem[MAX_PATH + 1]{};
+        ULARGE_INTEGER total{};
+        // A disconnected network drive should still be selectable.
+        if (type != DRIVE_REMOTE) {
+            GetVolumeInformationW(root, label, MAX_PATH + 1, nullptr, nullptr, nullptr,
+                                  filesystem, MAX_PATH + 1);
+            GetDiskFreeSpaceExW(root, nullptr, &total, nullptr);
+        }
+        std::string row = CompareStringOrdinal(driveName.c_str(), -1, currentDrive.c_str(), -1, TRUE)
+            == CSTR_EQUAL ? "*" : " ";
+        row += driveName.u8string() + "  " + kind;
+        row.resize(16, ' ');
+        auto fsName = fs::path(filesystem).u8string();
+        fsName.resize(8, ' ');
+        row += fsName;
+        auto volume = displayText(fs::path(label).u8string());
+        volume.resize(TText::scroll(volume, 17, False));
+        row += volume;
+        if (total.QuadPart) {
+            row.append(17 - strwidth(volume), ' ');
+            constexpr uint64_t gibibyte = uint64_t{1} << 30;
+            row += total.QuadPart >= gibibyte ? std::to_string(total.QuadPart / gibibyte) + "G" :
+                std::to_string(total.QuadPart / (uint64_t{1} << 20)) + "M";
+        }
+        drives.push_back({root, std::move(row)});
+    }
+    return drives;
+}
+
+class DriveList : public TListViewer {
+public:
+    DriveList(TRect bounds, TScrollBar *scroll, const std::vector<LocalDrive> &drives) :
+        TListViewer(bounds, 1, nullptr, scroll), drives(drives)
+    {
+        setRange(static_cast<short>(drives.size()));
+    }
+
+    void getText(char *dest, short item, short maxLen) override
+    {
+        const auto &text = drives.at(item).description;
+        size_t length = std::min(text.size(), static_cast<size_t>(maxLen));
+        while (length < text.size() && length && (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80)
+            --length;
+        text.copy(dest, length);
+        dest[length] = '\0';
+    }
+
+private:
+    const std::vector<LocalDrive> &drives;
+};
+
+class ChangeDriveDialog : public TDialog {
+public:
+    ChangeDriveDialog(TRect bounds, const std::vector<LocalDrive> &drives) :
+        TWindowInit(initFrame), TDialog(bounds, "Change Drive")
+    {
+        auto *scroll = new TScrollBar(TRect(size.x - 2, 1, size.x - 1, size.y - 1));
+        insert(scroll);
+        list = new DriveList(TRect(1, 1, size.x - 2, size.y - 1), scroll, drives);
+        insert(list);
+        for (size_t i = 0; i < drives.size(); ++i)
+            if (drives[i].description.front() == '*')
+                list->focusItem(static_cast<short>(i));
+        list->select();
+    }
+
+    int selection() const { return list->focused; }
+
+    void handleEvent(TEvent &event) override
+    {
+        if ((event.what == evKeyDown && event.keyDown.keyCode == kbEnter) ||
+            (event.what == evBroadcast && event.message.command == cmListItemSelected &&
+             event.message.infoPtr == list)) {
+            endModal(cmOK);
+            clearEvent(event);
+            return;
+        }
+        TDialog::handleEvent(event);
+    }
+
+private:
+    DriveList *list;
+};
+#endif
 
 struct SftpDeleter {
     void operator()(sftp_session value) const { sftp_free(value); }
@@ -218,13 +339,24 @@ std::string joinRemote(const std::string &dir, const std::string &name)
     return dir == "/" ? dir + name : dir + "/" + name;
 }
 
-void sortEntries(std::vector<Entry> &entries)
+enum class FileSort { name, size, modified };
+
+void sortEntries(std::vector<Entry> &entries, FileSort column, bool descending)
 {
-    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+    std::sort(entries.begin(), entries.end(), [column, descending](const Entry &a, const Entry &b) {
         if (a.name == ".." || b.name == "..")
             return a.name == ".." && b.name != "..";
         if (a.directory != b.directory)
             return a.directory;
+        const auto compare = [descending](const auto &left, const auto &right) {
+            if (!left || !right)
+                return left.has_value();
+            return descending ? *left > *right : *left < *right;
+        };
+        if (column == FileSort::size && a.bytes != b.bytes)
+            return compare(a.bytes, b.bytes);
+        if (column == FileSort::modified && a.modified != b.modified)
+            return compare(a.modified, b.modified);
         return a.name < b.name;
     });
 }
@@ -379,7 +511,27 @@ public:
         if (columns.sizeStart > 0) {
             line.moveStr(offset + columns.sizeStart + columns.sizeWidth - 4, "Size", panelTitle);
             line.moveStr(offset + columns.dateStart, "Modified", panelTitle, columns.dateWidth);
+            const char *arrow = descending ? "▼" : "▲";
+            if (sortColumn == FileSort::size)
+                line.moveStr(offset + columns.sizeStart, arrow, panelTitle, 1);
+            else if (sortColumn == FileSort::modified)
+                line.moveStr(offset + columns.dateStart + 9, arrow, panelTitle, 1);
         }
+    }
+
+    bool sortAt(int column)
+    {
+        const FileColumns columns(size.x);
+        if (columns.sizeStart <= 0 || column < columns.sizeStart || column >= size.x)
+            return false;
+        const auto requested = column < columns.dateStart ? FileSort::size : FileSort::modified;
+        descending = sortColumn == requested && !descending;
+        sortColumn = requested;
+        const auto name = selected() ? selected()->name : std::string{};
+        sortEntries(entries, sortColumn, descending);
+        focusByName(name);
+        drawView();
+        return true;
     }
 
     void mark()
@@ -407,7 +559,7 @@ public:
 
     void display(std::vector<Entry> data, std::string_view focusName = {}, bool preserveMarks = false)
     {
-        sortEntries(data);
+        sortEntries(data, sortColumn, descending);
         if (data.size() > static_cast<size_t>(std::numeric_limits<short>::max()))
             data.resize(std::numeric_limits<short>::max());
         entries = std::move(data);
@@ -421,12 +573,7 @@ public:
             marked.clear();
         }
         setRange(static_cast<short>(entries.size()));
-        if (range) {
-            const auto item = std::find_if(entries.begin(), entries.end(), [focusName](const Entry &entry) {
-                return entry.name == focusName;
-            });
-            focusItem(item == entries.end() ? 0 : static_cast<short>(item - entries.begin()));
-        }
+        focusByName(focusName);
         drawView();
     }
 
@@ -437,6 +584,16 @@ public:
     }
 
 private:
+    void focusByName(std::string_view name)
+    {
+        if (!range)
+            return;
+        const auto item = std::find_if(entries.begin(), entries.end(), [name](const Entry &entry) {
+            return entry.name == name;
+        });
+        focusItem(item == entries.end() ? 0 : static_cast<short>(item - entries.begin()));
+    }
+
     static void drawSeparators(TDrawBuffer &line, int offset, const FileColumns &columns, TColor background)
     {
         if (columns.sizeStart <= 0)
@@ -448,6 +605,8 @@ private:
 
     std::vector<Entry> entries;
     std::set<std::string> marked;
+    FileSort sortColumn = FileSort::name;
+    bool descending = false;
 };
 
 class FileContents : public TListViewer {
@@ -585,9 +744,213 @@ struct PartialFile {
     std::string remoteDirectory;
 };
 
+struct TransferProgress {
+    using Clock = std::chrono::steady_clock;
+    std::atomic<int> percent{0};
+    std::atomic<int64_t> deadlineMs{0};
+};
+
+enum class UploadStatus { queued, uploading, completed, failed, cancelled, skipped };
+
+struct UploadRow {
+    std::string local;
+    std::string remote;
+    std::string mode;
+    std::optional<uintmax_t> size;
+    UploadStatus status = UploadStatus::queued;
+    uintmax_t transferred = 0;
+    uintmax_t speed = 0;
+    int64_t deadlineMs = 0;
+    TransferProgress::Clock::time_point started;
+    TransferProgress::Clock::time_point finished;
+    std::string message;
+};
+
+std::mutex uploadQueueLock;
+std::vector<std::shared_ptr<UploadRow>> uploadQueue;
+
+std::string queueSize(uintmax_t bytes)
+{
+    constexpr char units[] = "BKMGT";
+    size_t unit = 0;
+    while (bytes >= 1024 && unit < sizeof(units) - 2) {
+        bytes /= 1024;
+        ++unit;
+    }
+    return std::to_string(bytes) + units[unit];
+}
+
+std::string queueTime(int64_t seconds)
+{
+    return std::to_string(seconds / 60) + "m " + std::to_string(seconds % 60) + "s";
+}
+
+std::string uploadLine(const UploadRow *row, int width)
+{
+    const auto now = TransferProgress::Clock::now();
+    const int pathWidth = std::max(8, (width - 59) / 2);
+    std::string result;
+    const auto add = [&result](std::string value, int columns) {
+        value.resize(TText::scroll(value, columns - 1, False));
+        result += value;
+        result.append(std::max(0, columns - strwidth(value)), ' ');
+    };
+    if (!row) {
+        add("Status", 11);
+        add("Local path", pathWidth);
+        add("Remote path", pathWidth);
+        add("Mode", 6);
+        add("Size", 7);
+        add("Sent", 7);
+        add("Speed", 8);
+        add("Elapsed", 9);
+        add("Left", 9);
+        return result;
+    }
+    constexpr const char *statuses[]{"Queued", "Uploading", "Completed", "Failed", "Cancelled", "Skipped"};
+    add(statuses[static_cast<size_t>(row->status)], 11);
+    add(displayText(row->local), pathWidth);
+    add(displayText(row->remote), pathWidth);
+    add(row->mode, 6);
+    add(row->size ? queueSize(*row->size) : "-", 7);
+    add(queueSize(row->transferred), 7);
+    add(row->speed && row->status == UploadStatus::uploading ? queueSize(row->speed) + "/s" : "-", 8);
+    const auto end = row->finished == TransferProgress::Clock::time_point{} ? now : row->finished;
+    add(row->started == TransferProgress::Clock::time_point{} ? "-" :
+        queueTime(std::chrono::duration_cast<std::chrono::seconds>(end - row->started).count()), 9);
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    add(row->deadlineMs && row->status == UploadStatus::uploading ?
+        queueTime(std::max<int64_t>(1, (row->deadlineMs - nowMs + 999) / 1000)) : "-", 9);
+    return result;
+}
+
+class UploadQueueList : public TListViewer {
+public:
+    UploadQueueList(TRect bounds, TScrollBar *scroll) :
+        TListViewer(bounds, 1, nullptr, scroll)
+    {
+        growMode = gfGrowHiX | gfGrowHiY;
+    }
+
+    void refresh()
+    {
+        {
+            std::lock_guard<std::mutex> lock(uploadQueueLock);
+            rows.clear();
+            for (const auto &row : uploadQueue)
+                rows.push_back(*row);
+        }
+        const auto count = static_cast<short>(std::min<size_t>(rows.size(), std::numeric_limits<short>::max()));
+        if (range != count)
+            setRange(count);
+        drawView();
+    }
+
+    void getText(char *dest, short item, short maxLen) override
+    {
+        const auto line = uploadLine(&rows.at(item), size.x);
+        const auto bytes = std::min<size_t>(line.size(), maxLen);
+        size_t length = bytes;
+        while (length < line.size() && length && (static_cast<unsigned char>(line[length]) & 0xC0) == 0x80)
+            --length;
+        line.copy(dest, length);
+        dest[length] = '\0';
+    }
+
+    const UploadRow *selected() const
+    {
+        return focused >= 0 && focused < range ? &rows[focused] : nullptr;
+    }
+
+private:
+    std::vector<UploadRow> rows;
+};
+
+class UploadQueueText : public TView {
+public:
+    UploadQueueText(TRect bounds, const UploadQueueList &list, bool header) :
+        TView(bounds), list(list), header(header)
+    {
+        growMode = header ? gfGrowHiX : gfGrowHiX | gfGrowLoY | gfGrowHiY;
+    }
+
+    void draw() override
+    {
+        const auto *selected = list.selected();
+        if (header) {
+            drawLine(0, uploadLine(nullptr, size.x));
+        } else {
+            drawLine(0, selected ? "Local: " + displayText(selected->local) : "No uploads");
+            drawLine(1, selected ? "Remote: " + displayText(selected->remote) : "");
+            drawLine(2, selected && !selected->message.empty() ? displayText(selected->message) : "");
+        }
+    }
+
+private:
+    const UploadQueueList &list;
+    bool header;
+
+    void drawLine(int y, const std::string &text)
+    {
+        TDrawBuffer line;
+        const auto color = getColor(1);
+        line.moveChar(0, ' ', color, size.x);
+        if (size.x > 1)
+            line.moveStr(1, text, color, size.x - 1);
+        writeLine(0, y, size.x, 1, line);
+    }
+};
+
+constexpr ushort uploadQueueContext = 160;
+
+class UploadQueueWindow : public BlueWindow {
+public:
+    explicit UploadQueueWindow(TRect bounds) :
+        TWindowInit(initFrame), BlueWindow(bounds, "Upload queue")
+    {
+        helpCtx = uploadQueueContext;
+        eventMask |= evBroadcast;
+        auto *bar = new TScrollBar(TRect(size.x - 2, 2, size.x - 1, size.y - 4));
+        bar->growMode = gfGrowLoX | gfGrowHiX | gfGrowHiY;
+        insert(bar);
+        list = new UploadQueueList(TRect(1, 2, size.x - 2, size.y - 4), bar);
+        insert(list);
+        insert(new UploadQueueText(TRect(1, 1, size.x - 2, 2), *list, true));
+        details = new UploadQueueText(TRect(1, size.y - 4, size.x - 1, size.y - 1), *list, false);
+        insert(details);
+        list->select();
+        list->refresh();
+    }
+
+    void sizeLimits(TPoint &minimum, TPoint &maximum) override
+    {
+        BlueWindow::sizeLimits(minimum, maximum);
+        minimum.y = std::min<int>(7, maximum.y);
+    }
+
+    void handleEvent(TEvent &event) override
+    {
+        if (event.what == evBroadcast && event.message.command == cmTimerExpired) {
+            const auto now = TransferProgress::Clock::now();
+            if (now >= nextRefresh) {
+                nextRefresh = now + std::chrono::milliseconds(250);
+                list->refresh();
+                details->drawView();
+            }
+            return;
+        }
+        BlueWindow::handleEvent(event);
+    }
+
+private:
+    UploadQueueList *list;
+    UploadQueueText *details;
+    TransferProgress::Clock::time_point nextRefresh;
+};
+
 class RemoteFiles {
 public:
-    RemoteFiles(ssh_session ssh, FileTransferMode mode, std::atomic<int> *progress = nullptr,
+    RemoteFiles(ssh_session ssh, FileTransferMode mode, TransferProgress *progress = nullptr,
                 PartialFile *partial = nullptr, const std::atomic<bool> *cancel = nullptr) :
         ssh(ssh), mode(mode), progress(progress), partial(partial), cancel(cancel)
     {
@@ -878,6 +1241,7 @@ public:
                 }
                 partial->remote = staging;
                 partial->remoteDirectory = temp;
+                beginProgress(0, bytes);
                 char buffer[32768];
                 for (uintmax_t remaining = bytes; remaining;) {
                     const auto size = std::min<uintmax_t>(remaining, sizeof(buffer));
@@ -938,7 +1302,7 @@ public:
 
     void sendFile(const fs::path &path, const std::string &remote, uintmax_t bytes)
     {
-        report(0, bytes);
+        beginProgress(0, bytes);
         std::ifstream in(path, std::ios::binary);
         if (!in)
             throw std::runtime_error("Could not open the local source file.");
@@ -980,7 +1344,7 @@ public:
         if (sftp_seek64(out.get(), sent) != SSH_OK)
             sftpTransferError("Could not seek to the end of the remote partial file", staging);
 
-        report(sent, bytes);
+        beginProgress(sent, bytes);
         char buffer[16384];
         while (sent < bytes) {
             const auto count = std::min<uintmax_t>(bytes - sent, sizeof(buffer));
@@ -1036,7 +1400,7 @@ public:
             throw std::runtime_error("Could not open the local partial file.");
         partial->local = staging;
 
-        report(received, info->size);
+        beginProgress(received, info->size);
         char buffer[16384];
         while (true) {
             const auto count = sftp_read(input.get(), buffer, sizeof(buffer));
@@ -1097,7 +1461,7 @@ public:
             remaining = scpReceiveHeader(channel.get(), remote);
         }
         expectedBytes = remaining;
-        report(0, expectedBytes);
+        beginProgress(0, expectedBytes);
         uintmax_t received = 0;
         auto tempDir = destination.parent_path() / ".sshtv-transfer";
         for (unsigned suffix = 1; !fs::create_directory(tempDir); ++suffix)
@@ -1152,10 +1516,21 @@ public:
 
     sftp_session sftpHandle() const { return sftp.get(); }
 
+    void trackUpload(UploadRow *row)
+    {
+        uploadRow = row;
+        lastReportedBytes = 0;
+    }
+
 private:
     ssh_session ssh;
     FileTransferMode mode;
-    std::atomic<int> *progress;
+    TransferProgress *progress;
+    TransferProgress::Clock::time_point progressStart;
+    TransferProgress::Clock::time_point nextEstimate;
+    uintmax_t initialBytes = 0;
+    uintmax_t lastReportedBytes = 0;
+    UploadRow *uploadRow = nullptr;
     PartialFile *partial;
     const std::atomic<bool> *cancel;
     Sftp sftp;
@@ -1166,11 +1541,45 @@ private:
             throw std::runtime_error("File transfer cancelled.");
     }
 
-    void report(uintmax_t bytes, uintmax_t total) const
+    void beginProgress(uintmax_t bytes, uintmax_t total)
+    {
+        progressStart = nextEstimate = TransferProgress::Clock::now();
+        initialBytes = bytes;
+        lastReportedBytes = bytes;
+        if (progress)
+            progress->deadlineMs = 0;
+        report(bytes, total);
+    }
+
+    void report(uintmax_t bytes, uintmax_t total)
     {
         checkCancelled();
-        if (progress)
-            *progress = total ? static_cast<int>(100.0 * std::min(bytes, total) / total) : 0;
+        if (!progress)
+            return;
+        progress->percent = total ? static_cast<int>(100.0 * std::min(bytes, total) / total) : 0;
+        const auto now = TransferProgress::Clock::now();
+        const bool sampleDue = bytes > initialBytes && now >= nextEstimate;
+        if (bytes >= total) {
+            progress->deadlineMs = 0;
+        } else if (sampleDue) {
+            nextEstimate = now + std::chrono::milliseconds(250);
+            using Milliseconds = std::chrono::duration<double, std::milli>;
+            const auto spent = Milliseconds(now - progressStart).count();
+            const auto remaining = spent * (total - bytes) / (bytes - initialBytes);
+            const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now.time_since_epoch()).count();
+            progress->deadlineMs = nowMs + static_cast<int64_t>(
+                std::min(remaining, Milliseconds(std::chrono::hours(24 * 365)).count()));
+        }
+        if (uploadRow && (bytes >= total || sampleDue)) {
+            std::lock_guard<std::mutex> lock(uploadQueueLock);
+            uploadRow->transferred += bytes - lastReportedBytes;
+            lastReportedBytes = bytes;
+            const auto spent = std::chrono::duration<double>(now - progressStart).count();
+            if (spent > 0.1)
+                uploadRow->speed = static_cast<uintmax_t>((bytes - initialBytes) / spent);
+            uploadRow->deadlineMs = progress->deadlineMs.load();
+        }
     }
 
     [[noreturn]] void sftpTransferError(const char *operation, const std::string &path) const
@@ -1304,6 +1713,12 @@ public:
         }
 
 #ifdef _WIN32
+        if (event.what == evKeyDown &&
+            TKey(event.keyDown.keyCode, event.keyDown.controlKeyState) == kbAltF1) {
+            clearEvent(event);
+            runAction([this] { changeLocalDrive(); });
+            return;
+        }
         if (event.what == evMouseDown && (event.mouse.buttons & mbRightButton) &&
             localPanel->mouseInView(event.mouse.where)) {
             const auto *entry = localPanel->focusEntryAt(event.mouse.where);
@@ -1402,6 +1817,32 @@ public:
     }
 
 private:
+#ifdef _WIN32
+    void changeLocalDrive()
+    {
+        const auto drives = listLocalDrives(localPath.root_name());
+        if (drives.empty())
+            return;
+        auto *desktop = TProgram::deskTop;
+        const int width = std::min(54, static_cast<int>(desktop->size.x));
+        const int height = std::min(static_cast<int>(drives.size()) + 2, static_cast<int>(desktop->size.y));
+        if (width < 18 || height < 3)
+            return;
+        const auto center = desktop->makeLocal(localPanel->makeGlobal(
+            TPoint{localPanel->size.x / 2, localPanel->size.y / 2}));
+        const auto x = std::clamp<int>(center.x - width / 2, 0, desktop->size.x - width);
+        const auto y = std::clamp<int>(center.y - height / 2, 0, desktop->size.y - height);
+        auto *dialog = new ChangeDriveDialog(TRect(x, y, x + width, y + height), drives);
+        const Dialog owner(dialog);
+        if (desktop->execView(dialog) != cmOK)
+            return;
+        const auto &root = drives.at(dialog->selection()).root;
+        setLocal(root, listLocal(root));
+        localPanel->select();
+        rememberDirectories();
+    }
+#endif
+
     void pasteCutEntries()
     {
         const bool toLocal = localSelected();
@@ -1532,6 +1973,22 @@ private:
         explicit PanelHeading(FileManager &manager) :
             TView(TRect(0, 0, 1, 1)), manager(manager) {}
 
+        void handleEvent(TEvent &event) override
+        {
+            if (event.what != evMouseDown || !(event.mouse.buttons & mbLeftButton))
+                return;
+            const auto point = makeLocal(event.mouse.where);
+            if (point.y != 1)
+                return;
+            const int rightOffset = manager.localPanel->size.x + 1;
+            const bool right = point.x >= rightOffset;
+            auto *panel = right ? manager.remotePanel : manager.localPanel;
+            if (panel->sortAt(point.x - (right ? rightOffset : 0))) {
+                drawView();
+                clearEvent(event);
+            }
+        }
+
         void draw() override
         {
             if (size.x <= 0)
@@ -1575,7 +2032,7 @@ private:
     std::string transferOperation;
     std::vector<std::string> transferLogItems;
     size_t completedTransferItems = 0;
-    std::atomic<int> transferPercent{0};
+    TransferProgress transferProgress;
     PartialFile partial;
     std::atomic<bool> cancelTransfer{false};
     bool confirmingClose = false;
@@ -1591,7 +2048,7 @@ private:
 
         void update()
         {
-            if (displayed != manager.transferPercent.load())
+            if (displayed != manager.transferProgress.percent.load() || displayedSeconds != remainingSeconds())
                 drawView();
         }
 
@@ -1599,16 +2056,23 @@ private:
         {
             if (size.x < 2)
                 return;
-            const int percent = manager.transferPercent.load();
+            const int percent = manager.transferProgress.percent.load();
             displayed = percent;
+            displayedSeconds = remainingSeconds();
             const int filled = size.x * percent / 100;
-            const std::string label = displayText(manager.transferOperation) + "  " +
-                                      std::to_string(percent) + "%";
+            std::string suffix = "  " + std::to_string(percent) + "%  Elapsed time: ";
+            if (displayedSeconds < 0)
+                suffix += "--";
+            else
+                suffix += std::to_string(displayedSeconds / 60) + "m " +
+                          std::to_string(displayedSeconds % 60) + "s";
+            auto operation = displayText(manager.transferOperation);
+            operation.resize(TText::scroll(operation, std::max(0, size.x - 1 - strwidth(suffix)), False));
             TDrawBuffer line;
             const TColorAttr unfilled(TColorRGB(255, 255, 255), TColorRGB(0, 0, 100));
             const TColorAttr completed(TColorRGB(0, 0, 0), TColorRGB(97, 214, 214));
             line.moveChar(0, ' ', unfilled, size.x);
-            line.moveStr(1, label, unfilled, std::max(0, size.x - 1));
+            line.moveStr(1, operation + suffix, unfilled, size.x - 1);
             for (int x = 0; x < filled; ++x)
                 line.putAttribute(x, completed);
             writeLine(0, 0, size.x, 1, line);
@@ -1617,6 +2081,19 @@ private:
     private:
         FileManager &manager;
         int displayed = -1;
+        int64_t displayedSeconds = -1;
+
+        int64_t remainingSeconds() const
+        {
+            if (manager.transferProgress.percent.load() == 100)
+                return 0;
+            const auto deadline = manager.transferProgress.deadlineMs.load();
+            if (!deadline)
+                return -1;
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                TransferProgress::Clock::now().time_since_epoch()).count();
+            return std::max<int64_t>(1, (deadline - now + 999) / 1000);
+        }
     };
     ProgressBar *progressBar = nullptr;
 
@@ -1737,6 +2214,48 @@ private:
         input->select();
         return TProgram::deskTop->execView(dialog.get()) == cmOK ? input->data : "";
     }
+
+#ifdef __linux__
+    std::string askRemoteMovePath(const std::string &title, const std::string &localDefault,
+                                  const std::string &remoteDefault, bool &onServer)
+    {
+        class DestinationToggle : public TCheckBoxes {
+        public:
+            DestinationToggle(TInputLine &input, const std::string &localDefault,
+                              const std::string &remoteDefault) :
+                TCheckBoxes(TRect(16, 4, 45, 5), new TSItem("~M~ove on server", nullptr)),
+                input(input), localDefault(localDefault), remoteDefault(remoteDefault) {}
+
+            void press(int item) override
+            {
+                const auto &previous = mark(0) ? remoteDefault : localDefault;
+                TCheckBoxes::press(item);
+                if (previous == input.data) {
+                    std::string value(input.dataSize(), '\0');
+                    const auto &next = mark(0) ? remoteDefault : localDefault;
+                    next.copy(value.data(), input.maxLen);
+                    input.setData(value.data());
+                }
+            }
+
+        private:
+            TInputLine &input;
+            const std::string &localDefault;
+            const std::string &remoteDefault;
+        };
+
+        auto dialog = makeDialog(65, 10, title.c_str());
+        auto *input = addField(*dialog, 2, "~N~ame or path", 1023, localDefault);
+        auto *toggle = new DestinationToggle(*input, localDefault, remoteDefault);
+        dialog->insert(toggle);
+        addButtons(*dialog, "OK");
+        input->select();
+        if (TProgram::deskTop->execView(dialog.get()) != cmOK)
+            return {};
+        onServer = toggle->mark(0);
+        return input->data;
+    }
+#endif
 
     void rememberDirectories()
     {
@@ -1874,6 +2393,54 @@ private:
         refreshSelectedPanel();
     }
 
+    void moveToRemotePath(const std::vector<Entry> &entries, const std::string &requested)
+    {
+        std::string directory;
+        std::string name;
+        {
+            BlockingSsh blocking(*connection);
+            if (remoteFiles->isRemoteDirectory(requested)) {
+                directory = remoteFiles->canonicalRemote(requested);
+            } else {
+                if (entries.size() != 1 || requested.back() == '/')
+                    throw std::runtime_error("Select an existing remote destination directory.");
+                const auto slash = requested.find_last_of('/');
+                directory = remoteFiles->canonicalRemote(requested.substr(0, std::max<size_t>(1, slash)));
+                name = requested.substr(slash + 1);
+            }
+        }
+        if (directory == remotePath && (name.empty() || name == entries.front().name))
+            return;
+        if (!confirm("Move " + describe(entries) + " on the server?"))
+            return;
+
+        BlockingSsh blocking(*connection);
+        const auto destination = remoteFiles->listRemote(directory);
+        for (const auto &entry : entries) {
+            const auto source = joinRemote(remotePath, entry.name);
+            const auto &target = name.empty() ? entry.name : name;
+            if (entry.directory &&
+                (directory == source || directory.compare(0, source.size() + 1, source + "/") == 0))
+                throw std::runtime_error("Cannot move a directory into itself: " + displayText(entry.name));
+            if (std::any_of(destination.begin(), destination.end(), [&](const Entry &item) {
+                    return item.name == target;
+                }))
+                throw std::runtime_error("The destination already contains " + displayText(target) + ".");
+        }
+        try {
+            for (const auto &entry : entries) {
+                const auto target = joinRemote(directory, name.empty() ? entry.name : name);
+                remoteFiles->moveRemoteItem(joinRemote(remotePath, entry.name), target);
+                logLine("Move " + entry.name + " on server completed: " + target);
+            }
+        } catch (...) {
+            setRemote(remotePath, remoteFiles->listRemote(remotePath));
+            throw;
+        }
+        setRemote(remotePath, remoteFiles->listRemote(remotePath),
+                  directory == remotePath ? name : std::string{});
+    }
+
     void moveFiles()
     {
         const auto entries = selectedEntries();
@@ -1884,10 +2451,38 @@ private:
             const auto &name = entries.front().name;
             target = fromLocal ? joinRemote(remotePath, name) : (localPath / localName(name)).u8string();
         }
-        const auto requested = askPath("Rename or move " + describe(entries),
-                                       "~N~ame or path", "OK", target);
+        const auto title = "Rename or move " + describe(entries);
+#ifdef __linux__
+        bool onServer = false;
+        const auto requested = fromLocal ? askPath(title, "~N~ame or path", "OK", target) :
+            askRemoteMovePath(title, target,
+                              includeName ? joinRemote(remotePath, entries.front().name) : remotePath,
+                              onServer);
+#else
+        const auto requested = askPath(title, "~N~ame or path", "OK", target);
+#endif
         if (requested.empty())
             return;
+
+        if (!fromLocal && requested.compare(0, 7, "remote:") == 0) {
+            const auto path = requested.substr(7);
+            if (path.empty() || path.front() != '/')
+                throw std::runtime_error("Enter an absolute path after remote:.");
+            moveToRemotePath(entries, path);
+            return;
+        }
+#ifdef __linux__
+        if (onServer) {
+            moveToRemotePath(entries, remoteDestination(requested));
+            return;
+        }
+#endif
+#ifdef _WIN32
+        if (!fromLocal && requested.front() == '/' && requested.compare(0, 2, "//") != 0) {
+            moveToRemotePath(entries, requested);
+            return;
+        }
+#endif
 
         bool isPath = requested == "." || requested == ".." ||
                       requested.find('/') != std::string::npos;
@@ -1995,7 +2590,8 @@ private:
         const auto profile = connection->profile;
         const auto password = connection->password;
         const auto transferMode = mode;
-        transferPercent = 0;
+        transferProgress.percent = 0;
+        transferProgress.deadlineMs = 0;
         cancelTransfer = false;
         partial = {};
         transferLogItems.clear();
@@ -2005,35 +2601,83 @@ private:
         const auto direction = upload ? " to server" : " from server";
         for (const auto &entry : entries)
             transferLogItems.push_back(verb + entry.name + direction);
+        std::vector<std::shared_ptr<UploadRow>> uploads;
+        if (upload) {
+            for (const auto &entry : entries) {
+                auto row = std::make_shared<UploadRow>();
+                row->local = (localRoot / localName(entry.name)).u8string();
+                row->remote = !move || entries.size() > 1 ?
+                              joinRemote(remoteTarget, entry.name) : remoteTarget;
+                row->mode = transferMode == FileTransferMode::sftp ? "SFTP" :
+                            transferMode == FileTransferMode::scp ? "SCP" : "FISH";
+                row->size = entry.bytes;
+                uploads.push_back(std::move(row));
+            }
+        }
         transfer = std::async(std::launch::async,
             [this, upload, move, entries, localRoot, remoteRoot, localTarget, remoteTarget, profile,
-             password, transferMode, exactDestination] {
-                auto ssh = connectTo(profile);
-                if (ssh_session_is_known_server(ssh.get()) != SSH_KNOWN_HOSTS_OK)
-                    throw std::runtime_error("Could not verify the host key for the transfer connection.");
-                authenticateCachedSsh(ssh.get(), password.get());
-                RemoteFiles files(ssh.get(), transferMode, &transferPercent, &partial, &cancelTransfer);
-                const bool intoDirectory = !move || (!exactDestination &&
-                    (upload ? files.isRemoteDirectory(remoteTarget) : fs::is_directory(localTarget)));
-                if (!intoDirectory && entries.size() > 1)
-                    throw std::runtime_error("Select an existing destination directory for multiple items.");
-                for (const auto &entry : entries) {
-                    const auto name = localName(entry.name);
-                    const auto local = upload ? localRoot / name :
-                                       (intoDirectory ? localTarget / name : localTarget);
-                    const auto remote = !upload ? joinRemote(remoteRoot, entry.name) :
-                                        (intoDirectory ? joinRemote(remoteTarget, entry.name) : remoteTarget);
-                    try {
-                        if (upload)
-                            files.sendTree(local, remote, move);
-                        else
-                            files.receiveTree(remote, local, entry, move);
-                        ++completedTransferItems;
-                    } catch (const std::exception &error) {
-                        throw std::runtime_error(displayText(entry.name) + ": " + error.what());
+             password, transferMode, exactDestination, uploads] {
+                try {
+                    auto ssh = connectTo(profile);
+                    if (ssh_session_is_known_server(ssh.get()) != SSH_KNOWN_HOSTS_OK)
+                        throw std::runtime_error("Could not verify the host key for the transfer connection.");
+                    authenticateCachedSsh(ssh.get(), password.get());
+                    RemoteFiles files(ssh.get(), transferMode, &transferProgress, &partial, &cancelTransfer);
+                    const bool intoDirectory = !move || (!exactDestination &&
+                        (upload ? files.isRemoteDirectory(remoteTarget) : fs::is_directory(localTarget)));
+                    if (!intoDirectory && entries.size() > 1)
+                        throw std::runtime_error("Select an existing destination directory for multiple items.");
+                    for (const auto &entry : entries) {
+                        const auto name = localName(entry.name);
+                        const auto local = upload ? localRoot / name :
+                                           (intoDirectory ? localTarget / name : localTarget);
+                        const auto remote = !upload ? joinRemote(remoteRoot, entry.name) :
+                                            (intoDirectory ? joinRemote(remoteTarget, entry.name) : remoteTarget);
+                        try {
+                            if (upload) {
+                                auto &row = *uploads[completedTransferItems];
+                                {
+                                    std::lock_guard<std::mutex> lock(uploadQueueLock);
+                                    row.remote = remote;
+                                    row.status = UploadStatus::uploading;
+                                    row.started = TransferProgress::Clock::now();
+                                }
+                                files.trackUpload(&row);
+                                files.sendTree(local, remote, move);
+                                std::lock_guard<std::mutex> lock(uploadQueueLock);
+                                row.status = UploadStatus::completed;
+                                row.finished = TransferProgress::Clock::now();
+                            } else {
+                                files.receiveTree(remote, local, entry, move);
+                            }
+                            ++completedTransferItems;
+                        } catch (const std::exception &error) {
+                            throw std::runtime_error(displayText(entry.name) + ": " + error.what());
+                        }
                     }
+                } catch (const std::exception &error) {
+                    const bool cancelled = cancelTransfer.load();
+                    std::lock_guard<std::mutex> lock(uploadQueueLock);
+                    for (size_t i = completedTransferItems; i < uploads.size(); ++i) {
+                        auto &row = *uploads[i];
+                        row.status = cancelled ? UploadStatus::cancelled :
+                                     i == completedTransferItems ? UploadStatus::failed : UploadStatus::skipped;
+                        row.finished = TransferProgress::Clock::now();
+                        row.message = i == completedTransferItems ? error.what() : "Batch stopped.";
+                    }
+                    throw;
                 }
             });
+        if (!uploads.empty()) {
+            std::lock_guard<std::mutex> lock(uploadQueueLock);
+            for (auto item = uploadQueue.begin(); uploadQueue.size() >= 200 && item != uploadQueue.end();) {
+                if ((*item)->status == UploadStatus::queued || (*item)->status == UploadStatus::uploading)
+                    ++item;
+                else
+                    item = uploadQueue.erase(item);
+            }
+            uploadQueue.insert(uploadQueue.end(), uploads.begin(), uploads.end());
+        }
         for (const auto &item : transferLogItems)
             logLine("Queued: " + item);
         layoutPanels();
@@ -2095,6 +2739,21 @@ private:
 };
 
 } // namespace
+
+void showUploadQueue()
+{
+    auto *desktop = TProgram::deskTop;
+    if (auto *existing = desktop->firstThat([](TView *candidate, void *) -> Boolean {
+            return Boolean(candidate->helpCtx == uploadQueueContext);
+        }, nullptr)) {
+        existing->select();
+        return;
+    }
+    if (desktop->size.x < 32 || desktop->size.y < 7)
+        return;
+    if (auto *window = TProgram::application->validView(new UploadQueueWindow(desktop->getExtent())))
+        desktop->insert(window);
+}
 
 TWindow *createFileManager(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
                            FileTransferMode mode, SftpDirectoryChanged onDirectoriesChanged)

@@ -1,3 +1,14 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#endif
+
 #include "connection.h"
 #include "proxy.h"
 #include <algorithm>
@@ -190,6 +201,25 @@ Session connectTo(const Profile &profile)
     if (ssh_connect(session.get()) != SSH_OK)
         sshFailure(session.get(), "SSH connection failed");
     return session;
+}
+
+std::string sshConnectionAddress(ssh_session session, const Profile &profile)
+{
+    // Through a proxy the socket peer is the proxy, not the SSH server.
+    if (!profile.proxy.enabled) {
+        sockaddr_storage peer{};
+#ifdef _WIN32
+        int length = sizeof(peer);
+#else
+        socklen_t length = sizeof(peer);
+#endif
+        auto *address = reinterpret_cast<sockaddr *>(&peer);
+        char numericHost[NI_MAXHOST]{};
+        if (getpeername(ssh_get_fd(session), address, &length) == 0 &&
+            getnameinfo(address, length, numericHost, sizeof(numericHost), nullptr, 0, NI_NUMERICHOST) == 0)
+            return numericHost;
+    }
+    return profile.host;
 }
 
 std::string hostFingerprint(ssh_session session)

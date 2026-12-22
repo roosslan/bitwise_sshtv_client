@@ -11,8 +11,9 @@ A C++17 terminal-based SSH and SFTP client for Windows 10/11 x64 and Linux. The 
 - **SSH connection** opens automatically at startup with the restored connection details. Choose **Connect** to start the session, or cancel and press **F2** to reopen the dialog. After signing in, press **F2** in the SSH terminal or choose **Session → SFTP file manager** to open SFTP on the same connection.
 - **F4** loads a TOML profile and opens **SSH connection** with that profile's settings. **F6** saves the current profile. **Shift+F6** opens **Save profile as...**. In either profile dialog, click the arrow inside **File path** or press **Down** in that field to choose a recently loaded or saved profile. **Browse...** opens the standard Turbo Vision file dialog. In its file list, **Backspace** opens the parent directory. Saving uses the current host, port, user, and key path. At startup, the client restores the last named profile or the Host, User, Port, and private key path of the last connection entered without a saved profile.
 - When an SSH server uses keyboard-interactive sign-in, the client shows its prompts in order and masks answers the server marks as hidden.
-- **F9** opens the log. **Esc** closes the log and file preview.
+- **F12** opens the log. **Esc** closes the log and file preview.
 - After an SSH connection drops, press **F1** in its terminal window to reconnect.
+- When a remote application such as Midnight Commander enables mouse reporting, hold **Shift** and drag with the left mouse button to select terminal text locally.
 - In dialog fields, **Ctrl+Insert** copies selected text and **Shift+Insert** pastes from the clipboard. Password fields allow pasting.
 - **Options → Colors** opens the standard Turbo Vision palette editor. The terminal starts with RGB(0, 255, 0) text on black and honors colors set by remote applications.
 - **Help → About...** shows the version and credits. **Help → License...** shows the project's license status.
@@ -27,7 +28,7 @@ In SFTP, local files are on the left and remote files are on the right. Both pan
 | F6 | Rename or move |
 | F7 | Create a directory |
 | F8 | Delete |
-| F9 | Show log |
+| F12 | Show log |
 | F10 | Close SFTP |
 
 Copy, move, and delete use marked items or the focused row. Local deletion uses the system Trash. Remote deletion asks for confirmation before removing items on the server. Copies run in the background and report filename conflicts. Local editing uses vi on PATH, with vim.exe as a fallback on Windows. Remote editing uses vi on the server.

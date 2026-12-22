@@ -73,6 +73,7 @@ constexpr ushort cmCancelFileTransfers = 152;
 constexpr ushort cmFileManagerOptions = 153;
 constexpr ushort cmSelectAllText = 154;
 constexpr ushort cmProxyOptions = 155;
+constexpr ushort cmUploadQueue = 159;
 constexpr ushort cmSaveLogToFile = 157;
 constexpr ushort fileContext = 107;
 constexpr ushort forwardingContext = 109;
@@ -82,6 +83,7 @@ std::string displayText(std::string text);
 void logLine(const std::string &text);
 void showError(const std::string &text);
 void showTextViewer(const std::string &title, const std::string &text, size_t limit);
+void showUploadQueue();
 bool confirm(const std::string &text);
 TWindow *createTerminal(TRect bounds, std::shared_ptr<InteractiveConnection> connection,
                         const std::string &editPath = {});

@@ -15,6 +15,7 @@ struct SessionDeleter {
 using Session = std::unique_ptr<ssh_session_struct, SessionDeleter>;
 
 Session connectTo(const Profile &profile);
+std::string sshConnectionAddress(ssh_session session, const Profile &profile);
 std::string hostFingerprint(ssh_session session);
 [[noreturn]] void sshFailure(ssh_session session, const char *context);
 

@@ -731,9 +731,14 @@ public:
         return command;
     }
 
-    void setProfile(const std::filesystem::path &path)
+    void setProfile(const std::filesystem::path &path, const std::string &address)
     {
         profileName = displayText(path.filename().u8string());
+        if (!address.empty()) {
+            if (!profileName.empty())
+                profileName += "  ";
+            profileName += displayText(address);
+        }
         drawView();
     }
 
@@ -881,6 +886,7 @@ public:
                     break;
                 }
                 case cmLog: showLog(); break;
+                case cmUploadQueue: showUploadQueue(); break;
                 case cmSaveLogToFile: {
                     const bool enabled = !profile.saveLogToFile;
                     configureFileLog(enabled);
@@ -947,6 +953,7 @@ private:
     TPalette defaultPalette;
     Profile profile;
     Profile pendingProfile;
+    std::string connectedAddress;
     std::filesystem::path pendingProfilePath;
     std::vector<std::weak_ptr<InteractiveConnection>> connections;
     std::future<Session> pending;
@@ -975,7 +982,8 @@ private:
             + *new TMenuItem("Save profile ~a~s...", cmSaveProfileAs, kbShiftF6, hcNoContext, "Shift-F6")
             + newLine()
             + *new TMenuItem("Edit port ~f~orwardings", cmEditForwardings, kbNoKey)
-            + *new TMenuItem("Show lo~g~", cmLog, kbNoKey, hcNoContext, "F9")
+            + *new TMenuItem("Show lo~g~", cmLog, kbNoKey, hcNoContext, "F12")
+            + *new TMenuItem("~U~pload queue", cmUploadQueue, kbF11, hcNoContext, "F11")
             + newLine()
             + *new TMenuItem("E~x~it", cmQuit, kbAltX, hcNoContext, "Alt-X");
         auto &edit = *new TSubMenu("~E~dit", kbAltE) + editMenuItems();
@@ -1005,7 +1013,8 @@ private:
             + *new TStatusItem("~F3~ SFTP", kbF3, cmSftp)
             + *new TStatusItem("~F4~ Load", kbF4, cmLoadProfile)
             + *new TStatusItem("~F6~ Save", kbF6, cmSaveProfile)
-            + *new TStatusItem("~F9~ Log", kbF9, cmLog)
+            + *new TStatusItem("~F12~ Log", kbF12, cmLog)
+            + *new TStatusItem(nullptr, kbF11, cmUploadQueue)
             + *new TStatusItem("~F10~ Menu", kbF10, cmMenu)
             + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit)
             + *new TStatusItem(nullptr, kbAltF3, cmClose);
@@ -1018,7 +1027,8 @@ private:
             + *new TStatusItem("~F6~ Move", kbF6, cmMoveFile)
             + *new TStatusItem("~F7~ Mkdir", kbF7, cmMakeDirectory)
             + *new TStatusItem("~F8~ Del", kbF8, cmRecycle)
-            + *new TStatusItem("~F9~ Log", kbF9, cmLog)
+            + *new TStatusItem("~F12~ Log", kbF12, cmLog)
+            + *new TStatusItem(nullptr, kbF11, cmUploadQueue)
             + *new TStatusItem("~F10~ Close", kbF10, cmCloseFileManager)
             + *new TStatusItem(nullptr, kbAltF3, cmClose)
             + *new TStatusItem(nullptr, kbAltF10, cmMenu)
@@ -1027,7 +1037,8 @@ private:
         auto &terminalKeys = *new TStatusDef(terminalContext, terminalContext)
             + *new TStatusItem("~F2~ SFTP", kbF2, cmSftp)
             + *new TStatusItem("~F1~ Reconnect", kbF1, cmReconnect)
-            + *new TStatusItem("~F9~ Log", kbF9, cmLog)
+            + *new TStatusItem("~F12~ Log", kbF12, cmLog)
+            + *new TStatusItem(nullptr, kbF11, cmUploadQueue)
             + *new TStatusItem("~Alt-F10~ Menu", kbAltF10, cmMenu)
             + *new TStatusItem("~Alt-F3~ Close", kbAltF3, cmClose)
             + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit);
@@ -1149,6 +1160,7 @@ private:
                     writeProfile(path);
                 } else {
                     profile = loadProfile(path);
+                    connectedAddress.clear();
                     profilePath = path;
                     lastLoadedProfilePath = path;
                     restoreNamedProfile = true;
@@ -1335,6 +1347,8 @@ private:
             profile.port == previousPort && profile.identity == previousIdentity;
         // An edited endpoint stays a draft until the user saves it as a named profile.
         restoreNamedProfile = sameEndpoint && restoreNamedProfile;
+        if (!sameEndpoint)
+            connectedAddress.clear();
         updateProfileName();
         rememberLastProfile(restoreNamedProfile);
         pendingMode = mode;
@@ -1403,6 +1417,8 @@ private:
             if (pendingMode == ConnectionMode::reconnect) {
                 finishReconnect(std::move(session));
             } else if (verifyHost(session.get()) && signIn(session.get(), password)) {
+                const auto address = pendingMode == ConnectionMode::terminal ?
+                    sshConnectionAddress(session.get(), pendingProfile) : std::string{};
                 auto bounds = deskTop->getExtent();
                 TWindow *window = nullptr;
                 const char *message = nullptr;
@@ -1426,6 +1442,10 @@ private:
                 }
                 if (auto *view = validView(window)) {
                     deskTop->insert(view);
+                    if (!address.empty()) {
+                        connectedAddress = address;
+                        updateProfileName();
+                    }
                     logLine(message);
                 }
             } else {
@@ -1691,7 +1711,7 @@ private:
     void updateProfileName()
     {
         static_cast<ProfileMenuBar *>(menuBar)->setProfile(
-            restoreNamedProfile ? profilePath : std::filesystem::path{});
+            restoreNamedProfile ? profilePath : std::filesystem::path{}, connectedAddress);
     }
 
     void applyStartupColorDefaults()

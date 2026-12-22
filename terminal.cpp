@@ -92,7 +92,7 @@ public:
 
         options |= ofSelectable | ofFirstClick;
         growMode = gfGrowHiX | gfGrowHiY;
-        eventMask |= evBroadcast | evMouseWheel;
+        eventMask |= evBroadcast | evMouseWheel | evMouseMove;
         vterm_set_utf8(terminal.get(), 1);
         screen = vterm_obtain_screen(terminal.get());
         vterm_screen_enable_altscreen(screen, 1);
@@ -141,6 +141,7 @@ public:
         connection->shellOpen = true;
         ssh_set_blocking(session(), 0);
         closed = false;
+        mouseTracking = false;
         needsResize = false;
         outbound.clear();
         selectionStart = selectionEnd = -1;
@@ -259,6 +260,11 @@ public:
                 pump();
             return;
         }
+        if ((event.what & evMouse) && mouseTracking && !closed && !scrollOffset &&
+            !(event.mouse.controlKeyState & kbShift) && mouseInView(event.mouse.where)) {
+            forwardMouse(event);
+            return;
+        }
         if (event.what == evMouseDown && (event.mouse.buttons & mbLeftButton)) {
             selectWithMouse(event);
             return;
@@ -322,6 +328,44 @@ public:
     }
 
 private:
+    VTermModifier moveRemoteMouse(const MouseEventType &mouse)
+    {
+        const auto local = makeLocal(mouse.where);
+        const auto keys = mouse.controlKeyState;
+        const auto modifiers = static_cast<VTermModifier>(
+            (keys & kbShift ? VTERM_MOD_SHIFT : 0) |
+            (keys & kbAltShift ? VTERM_MOD_ALT : 0) |
+            (keys & kbCtrlShift ? VTERM_MOD_CTRL : 0));
+        vterm_mouse_move(terminal.get(), std::clamp<int>(local.y, 0, std::max(0, size.y - 1)),
+                         std::clamp<int>(local.x, 0, std::max(0, size.x - 1)), modifiers);
+        return modifiers;
+    }
+
+    void forwardMouse(TEvent &event)
+    {
+        auto modifiers = moveRemoteMouse(event.mouse);
+        if (event.what == evMouseWheel) {
+            const int button = event.mouse.wheel == mwUp ? 4 : event.mouse.wheel == mwDown ? 5 :
+                               event.mouse.wheel == mwLeft ? 6 : event.mouse.wheel == mwRight ? 7 : 0;
+            if (button)
+                vterm_mouse_button(terminal.get(), button, true, modifiers);
+        } else if (event.what == evMouseDown) {
+            constexpr uchar buttons[]{mbLeftButton, mbMiddleButton, mbRightButton};
+            const auto pressed = event.mouse.buttons;
+            for (int i = 0; i < 3; ++i)
+                if (pressed & buttons[i])
+                    vterm_mouse_button(terminal.get(), i + 1, true, modifiers);
+            // Track the release even if the pointer leaves the SSH view.
+            while (mouseEvent(event, evMouseMove))
+                moveRemoteMouse(event.mouse);
+            modifiers = moveRemoteMouse(event.mouse);
+            for (int i = 0; i < 3; ++i)
+                if (pressed & buttons[i])
+                    vterm_mouse_button(terminal.get(), i + 1, false, modifiers);
+        }
+        clearEvent(event);
+    }
+
     void returnToLiveOutput()
     {
         if (scrollOffset) {
@@ -368,6 +412,7 @@ private:
     std::deque<std::vector<VTermScreenCell>> history;
     int scrollOffset = 0;
     bool alternateScreen = false;
+    bool mouseTracking = false;
     bool cursorVisible = true;
     int selectionStart = -1;
     int selectionEnd = -1;
@@ -493,6 +538,8 @@ private:
             view.scrollOffset = 0;
         } else if (property == VTERM_PROP_CURSORVISIBLE) {
             view.cursorVisible = value->boolean;
+        } else if (property == VTERM_PROP_MOUSE) {
+            view.mouseTracking = value->number != VTERM_PROP_MOUSE_NONE;
         }
         return 1;
     }

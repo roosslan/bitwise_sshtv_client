@@ -76,6 +76,7 @@ constexpr ushort cmProxyOptions = 155;
 constexpr ushort cmUploadQueue = 159;
 constexpr ushort cmSaveLogToFile = 157;
 constexpr ushort fileContext = 107;
+constexpr ushort fileTransferContext = 161;
 constexpr ushort forwardingContext = 109;
 constexpr ushort terminalContext = 108;
 

@@ -557,6 +557,50 @@ public:
         return result;
     }
 
+    std::string selectionSummary() const
+    {
+        if (marked.empty())
+            return {};
+        size_t files = 0, directories = 0;
+        uintmax_t bytes = 0;
+        bool unknownSize = false;
+        for (const auto &entry : entries) {
+            if (!marked.count(entry.name))
+                continue;
+            if (entry.directory) {
+                ++directories;
+            } else {
+                ++files;
+                if (entry.bytes)
+                    bytes += *entry.bytes;
+                else
+                    unknownSize = true;
+            }
+        }
+
+        std::string summary = "Selected ";
+        if (files) {
+            constexpr const char *units[]{"B", "KB", "MB", "GB", "TB"};
+            size_t unit = 0;
+            double amount = static_cast<double>(bytes);
+            while (amount >= 1024 && unit + 1 < std::size(units)) {
+                amount /= 1024;
+                ++unit;
+            }
+            char size[48]{};
+            std::snprintf(size, sizeof(size), unit ? "%.1f %s" : "%.0f %s", amount, units[unit]);
+            summary += std::to_string(files) + (files == 1 ? " file (" : " files (");
+            summary += unknownSize ? "known size " : "total size ";
+            summary += std::string(size) + ")";
+        }
+        if (directories) {
+            if (files)
+                summary += " and ";
+            summary += std::to_string(directories) + (directories == 1 ? " directory" : " directories");
+        }
+        return summary;
+    }
+
     void display(std::vector<Entry> data, std::string_view focusName = {}, bool preserveMarks = false)
     {
         sortEntries(data, sortColumn, descending);
@@ -748,6 +792,24 @@ struct TransferProgress {
     using Clock = std::chrono::steady_clock;
     std::atomic<int> percent{0};
     std::atomic<int64_t> deadlineMs{0};
+
+    void startFile(std::string name)
+    {
+        std::lock_guard<std::mutex> lock(fileMutex);
+        filename = std::move(name);
+        percent = 0;
+        deadlineMs = 0;
+    }
+
+    std::string currentFile() const
+    {
+        std::lock_guard<std::mutex> lock(fileMutex);
+        return filename;
+    }
+
+private:
+    mutable std::mutex fileMutex;
+    std::string filename;
 };
 
 enum class UploadStatus { queued, uploading, completed, failed, cancelled, skipped };
@@ -1105,6 +1167,8 @@ public:
         checkCancelled();
         const auto status = fs::symlink_status(local);
         if (fs::is_regular_file(status)) {
+            if (progress)
+                progress->startFile(local.filename().u8string());
             const auto modified = fs::last_write_time(local);
             const auto bytes = fs::file_size(local);
             sendFile(local, remote, bytes);
@@ -1135,6 +1199,8 @@ public:
     {
         checkCancelled();
         if (entry.regular) {
+            if (progress)
+                progress->startFile(entry.name);
             receiveFile(remote, local, entry.bytes.value_or(0));
             if (move) {
                 checkCancelled();
@@ -1708,6 +1774,8 @@ public:
                         finishTransfer();
                     if (transfer.valid())
                         progressBar->update();
+                    if (summaryPanel != &selectedPanel())
+                        updateSelectionBar();
                     return;
             }
         }
@@ -1778,6 +1846,7 @@ public:
             }
             if (command == cmMarkFile) {
                 selectedPanel().mark();
+                updateSelectionBar();
                 clearEvent(event);
                 return;
             }
@@ -2030,12 +2099,15 @@ private:
     PanelHeading *heading = nullptr;
     std::future<void> transfer;
     std::string transferOperation;
+    const char *transferVerb = "Copy ";
     std::vector<std::string> transferLogItems;
     size_t completedTransferItems = 0;
     TransferProgress transferProgress;
     PartialFile partial;
     std::atomic<bool> cancelTransfer{false};
     bool confirmingClose = false;
+    std::string selectionSummary;
+    const FilePanel *summaryPanel = nullptr;
 
     bool transferRunning() const
     {
@@ -2048,7 +2120,8 @@ private:
 
         void update()
         {
-            if (displayed != manager.transferProgress.percent.load() || displayedSeconds != remainingSeconds())
+            if (displayed != manager.transferProgress.percent.load() || displayedSeconds != remainingSeconds() ||
+                displayedFile != manager.transferProgress.currentFile())
                 drawView();
         }
 
@@ -2056,9 +2129,17 @@ private:
         {
             if (size.x < 2)
                 return;
+            if (!manager.transfer.valid()) {
+                TDrawBuffer line;
+                line.moveChar(0, ' ', panelTitle, size.x);
+                line.moveStr(1, manager.selectionSummary, panelTitle, size.x - 1);
+                writeLine(0, 0, size.x, 1, line);
+                return;
+            }
             const int percent = manager.transferProgress.percent.load();
             displayed = percent;
             displayedSeconds = remainingSeconds();
+            displayedFile = manager.transferProgress.currentFile();
             const int filled = size.x * percent / 100;
             std::string suffix = "  " + std::to_string(percent) + "%  Elapsed time: ";
             if (displayedSeconds < 0)
@@ -2066,7 +2147,8 @@ private:
             else
                 suffix += std::to_string(displayedSeconds / 60) + "m " +
                           std::to_string(displayedSeconds % 60) + "s";
-            auto operation = displayText(manager.transferOperation);
+            auto operation = displayText(displayedFile.empty() ? manager.transferOperation :
+                                         manager.transferVerb + displayedFile);
             operation.resize(TText::scroll(operation, std::max(0, size.x - 1 - strwidth(suffix)), False));
             TDrawBuffer line;
             const TColorAttr unfilled(TColorRGB(255, 255, 255), TColorRGB(0, 0, 100));
@@ -2082,6 +2164,7 @@ private:
         FileManager &manager;
         int displayed = -1;
         int64_t displayedSeconds = -1;
+        std::string displayedFile;
 
         int64_t remainingSeconds() const
         {
@@ -2120,13 +2203,33 @@ private:
         if (!remotePanel)
             return;
         const int half = size.x / 2;
-        const int bottom = size.y - (transfer.valid() ? 2 : 1);
+        const int bottom = size.y - (transfer.valid() || !selectionSummary.empty() ? 2 : 1);
         localPanel->changeBounds(TRect(1, 3, half - 1, bottom));
         localScroll->changeBounds(TRect(half - 1, 3, half, bottom));
         remotePanel->changeBounds(TRect(half, 3, size.x - 2, bottom));
         remoteScroll->changeBounds(TRect(size.x - 2, 3, size.x - 1, bottom));
         heading->changeBounds(TRect(1, 1, size.x - 1, 3));
         progressBar->changeBounds(TRect(1, bottom, size.x - 1, bottom + 1));
+    }
+
+    void updateSelectionBar()
+    {
+        summaryPanel = &selectedPanel();
+        const auto summary = summaryPanel->selectionSummary();
+        if (summary == selectionSummary)
+            return;
+        const bool changedHeight = summary.empty() != selectionSummary.empty();
+        selectionSummary = summary;
+        if (transfer.valid())
+            return;
+        if (changedHeight) {
+            if (selectionSummary.empty())
+                progressBar->hide();
+            layoutPanels();
+            if (!selectionSummary.empty())
+                progressBar->show();
+        }
+        progressBar->drawView();
     }
 
     template<class Action>
@@ -2170,6 +2273,7 @@ private:
         localPath = std::move(path);
         localPanel->display(std::move(entries), focusName);
         heading->drawView();
+        updateSelectionBar();
     }
 
     void setRemote(std::string path, std::vector<Entry> entries, std::string_view focusName = {},
@@ -2178,6 +2282,7 @@ private:
         remotePath = std::move(path);
         remotePanel->display(std::move(entries), focusName, preserveMarks);
         heading->drawView();
+        updateSelectionBar();
     }
 
     FilePanel &selectedPanel() const
@@ -2590,14 +2695,14 @@ private:
         const auto profile = connection->profile;
         const auto password = connection->password;
         const auto transferMode = mode;
-        transferProgress.percent = 0;
-        transferProgress.deadlineMs = 0;
+        transferProgress.startFile({});
         cancelTransfer = false;
         partial = {};
         transferLogItems.clear();
         completedTransferItems = 0;
         transferringCutEntries = !cutSource.empty();
         const auto verb = move ? "Move " : "Copy ";
+        transferVerb = verb;
         const auto direction = upload ? " to server" : " from server";
         for (const auto &entry : entries)
             transferLogItems.push_back(verb + entry.name + direction);
@@ -2682,6 +2787,9 @@ private:
             logLine("Queued: " + item);
         layoutPanels();
         progressBar->show();
+        helpCtx = fileTransferContext;
+        if (TProgram::statusLine)
+            TProgram::statusLine->update();
         drawView();
     }
 
@@ -2691,6 +2799,9 @@ private:
             return;
 
         progressBar->hide();
+        helpCtx = fileContext;
+        if (TProgram::statusLine)
+            TProgram::statusLine->update();
         // The worker has finished; count only top-level items that succeeded.
         for (size_t i = 0; i < completedTransferItems; ++i)
             logLine(transferLogItems[i] + " completed");
@@ -2733,6 +2844,8 @@ private:
             BlockingSsh blocking(*connection);
             setRemote(remotePath, remoteFiles->listRemote(remotePath));
         });
+        if (!selectionSummary.empty())
+            progressBar->show();
         drawView();
     }
 

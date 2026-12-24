@@ -1018,8 +1018,10 @@ private:
             + *new TStatusItem("~F10~ Menu", kbF10, cmMenu)
             + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit)
             + *new TStatusItem(nullptr, kbAltF3, cmClose);
-        auto &fileKeys = *new TStatusDef(fileContext, fileContext)
+        const auto fileKeys = [](ushort context, const char *queueLabel) -> TStatusDef & {
+            return *new TStatusDef(context, context)
             + *new TStatusItem("~F2~ SSH", kbF2, cmSsh)
+            + *new TStatusItem(queueLabel, kbF11, cmUploadQueue)
             + *new TStatusItem("~Ins~ Mark", kbIns, cmMarkFile)
             + *new TStatusItem("~F3~ View", kbF3, cmViewFile)
             + *new TStatusItem("~F4~ Edit", kbF4, cmEditFile)
@@ -1028,12 +1030,14 @@ private:
             + *new TStatusItem("~F7~ Mkdir", kbF7, cmMakeDirectory)
             + *new TStatusItem("~F8~ Del", kbF8, cmRecycle)
             + *new TStatusItem("~F12~ Log", kbF12, cmLog)
-            + *new TStatusItem(nullptr, kbF11, cmUploadQueue)
             + *new TStatusItem("~F10~ Close", kbF10, cmCloseFileManager)
             + *new TStatusItem(nullptr, kbAltF3, cmClose)
             + *new TStatusItem(nullptr, kbAltF10, cmMenu)
             + *new TStatusItem(nullptr, kbAltX, cmQuit)
             + *new TStatusItem(nullptr, kbCtrlF7, cmChangeFolder);
+        };
+        auto &idleFileKeys = fileKeys(fileContext, nullptr);
+        auto &activeFileKeys = fileKeys(fileTransferContext, "~F11~ Upload queue");
         auto &terminalKeys = *new TStatusDef(terminalContext, terminalContext)
             + *new TStatusItem("~F2~ SFTP", kbF2, cmSftp)
             + *new TStatusItem("~F1~ Reconnect", kbF1, cmReconnect)
@@ -1042,7 +1046,7 @@ private:
             + *new TStatusItem("~Alt-F10~ Menu", kbAltF10, cmMenu)
             + *new TStatusItem("~Alt-F3~ Close", kbAltF3, cmClose)
             + *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit);
-        return new TStatusLine(rect, fileKeys + terminalKeys + defaultKeys);
+        return new TStatusLine(rect, idleFileKeys + activeFileKeys + terminalKeys + defaultKeys);
     }
 
     bool editProfile(const char *title, const char *action)
